@@ -1,0 +1,51 @@
+# Example GitHub Actions workflow: Security Shadow scope gate + SARIF upload.
+# Copy into .github/workflows/ in the repository you want to gate.
+name: Security Shadow
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write   # required only for SARIF upload to code scanning
+
+jobs:
+  shadow:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout reviewed ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so merge-base, blame, and history scan work
+
+      - name: Checkout security-shadow skill
+        uses: actions/checkout@v4
+        with:
+          repository: rahimira2/security-shadow
+          path: .security-shadow-skill
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Produce SARIF
+        run: |
+          python .security-shadow-skill/scripts/shadow_scope.py \
+            --repo . \
+            --base "origin/${{ github.base_ref || 'main' }}" \
+            --sarif > shadow.sarif
+
+      - name: Enforce severity gate
+        run: |
+          python .security-shadow-skill/scripts/shadow_scope.py \
+            --repo . \
+            --base "origin/${{ github.base_ref || 'main' }}" \
+            --fail-on review
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('shadow.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: shadow.sarif
+          category: security-shadow

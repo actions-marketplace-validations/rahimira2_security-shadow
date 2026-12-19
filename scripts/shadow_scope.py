@@ -12,14 +12,19 @@ Usage:
     python shadow_scope.py --base origin/main    # explicit base ref
     python shadow_scope.py --range v1.0.0..HEAD  # explicit git diff range
     python shadow_scope.py --commit abc1234      # single commit
+    python shadow_scope.py --pr 42               # GitHub pull request (uses `gh`)
     python shadow_scope.py --json                # machine-readable output
+    python shadow_scope.py --sarif               # SARIF 2.1.0 for code scanning
+    python shadow_scope.py --fail-on high        # CI gate (exit 3 on failure)
 
-Requires Python 3.8+ and git. Standard library only.
+Requires Python 3.8+ and git. Standard library only. `--pr` additionally needs
+the GitHub CLI (`gh`). `--write-baseline` is the only mode that writes a file.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -30,17 +35,106 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+EXIT_GATE_FAILED = 3
 MAX_UNTRACKED_BYTES = 2_000_000
 MAX_SCAN_LINE_CHARS = 4_000
 MAX_SNIPPET_CHARS = 180
 DEFAULT_MAX_SIGNALS = 150
 DEFAULT_MAX_HISTORY_COMMITS = 100
 MAX_IGNORED_SIGNALS = 200
+MAX_REACHABILITY_SYMBOLS = 25
+MAX_REFS_PER_SYMBOL = 8
+MAX_BLAME_FILES = 40
+MAX_DEPENDENCIES = 100
+MAX_CONTROL_ENTRIES = 80
 CONFIG_FILENAME = ".security-shadow.json"
+BASELINE_FILENAME = ".security-shadow.baseline.json"
+CONTEXT_RELPATH = ".security-shadow/context.md"
 HISTORY_MARKER = "__SS_COMMIT__"
 HISTORY_SECRET_RULE_IDS = {"SS001", "SS002", "SS003", "SS004", "SS005", "SS006", "SS007", "SS008", "SS009"}
 HISTORY_MESSAGE_RULE_IDS = {"SS001", "SS002", "SS003", "SS004", "SS005", "SS006", "SS008"}
+SECRET_RULE_IDS = set(HISTORY_SECRET_RULE_IDS) | {"SS013"}
+REACHABILITY_EXTS = {
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs",
+    ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".swift", ".c", ".cc", ".cpp",
+    ".hpp", ".sol", ".vy", ".move", ".cairo", ".scala", ".ex", ".exs", ".lua",
+    ".dart", ".vue", ".svelte",
+}
+SYMBOL_STOPLIST = {
+    "get", "set", "run", "main", "init", "index", "call", "apply", "read",
+    "write", "load", "save", "start", "stop", "parse", "build", "setup",
+    "update", "create", "delete", "render", "handle", "process", "execute",
+    "check", "validate", "test", "helper", "logger", "debug", "error",
+}
+DEP_SPEC_RE = re.compile(r"^(?:[\^~]|>=?|<=?|\*|latest\b|workspace:|git\+|git://|https?://|github:|file:|link:|npm:|\d)")
+DEP_POPULAR_NPM = set("""
+lodash react react-dom express axios next vue angular typescript webpack eslint
+prettier chalk commander debug dotenv moment zod uuid request body-parser
+mongoose sequelize prisma jest vite svelte tailwindcss cors jsonwebtoken bcrypt
+bcryptjs socket.io ws cheerio yargs glob minimatch semver underscore ramda rxjs
+dayjs nanoid classnames styled-components nodemon ts-node tsx esbuild rollup
+postcss autoprefixer babel-core core-js regenerator-runtime graphql apollo-server
+""".split())
+DEP_POPULAR_PYPI = set("""
+requests numpy pandas django flask fastapi pytest setuptools wheel urllib3
+certifi idna chardet pyyaml cryptography boto3 botocore sqlalchemy pydantic
+click jinja2 pillow scipy matplotlib celery redis psycopg2 psycopg2-binary
+aiohttp httpx beautifulsoup4 lxml openai anthropic langchain transformers torch
+tensorflow uvicorn gunicorn starlette attrs packaging six python-dateutil pytz
+tqdm rich typer black ruff mypy pre-commit pip
+""".split())
+DEP_ROOT_METADATA_KEYS = {
+    "name", "version", "description", "main", "module", "types", "typings",
+    "license", "author", "contributors", "homepage", "repository", "bugs",
+    "keywords", "private", "type", "engines", "scripts", "files", "workspaces",
+    "publishConfig", "peerDependenciesMeta", "browserslist", "eslintConfig",
+    "jest", "babel", "exports", "imports", "sideEffects", "packageManager",
+}
+DEP_LOCKFILES = [
+    ("package-lock.json", "npm"), ("pnpm-lock.yaml", "npm"), ("yarn.lock", "npm"),
+    ("poetry.lock", "pypi"), ("uv.lock", "pypi"), ("Pipfile.lock", "pypi"),
+    ("Cargo.lock", "cargo"), ("go.sum", "go"),
+]
+
+SECRET_KEYWORD_RE = re.compile(
+    r"(?i)(?:api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|bearer|"
+    r"private[_-]?key|access[_-]?key|auth[_-]?key|client[_-]?secret|session[_-]?key|"
+    r"encryption[_-]?key|signing[_-]?key)"
+)
+ENTROPY_TOKEN_RE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+ENTROPY_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+CONTROL_RULES = [
+    ("login_required", re.compile(r"@login_required\b")),
+    ("jwt_required", re.compile(r"@jwt_required\b")),
+    ("preauthorize", re.compile(r"@PreAuthorize\b")),
+    ("secured", re.compile(r"@Secured\b")),
+    ("roles_allowed", re.compile(r"@RolesAllowed\b")),
+    ("authenticated", re.compile(r"@authenticated\b")),
+    ("only_owner", re.compile(r"\bonlyOwner\b")),
+    ("only_role", re.compile(r"\bonlyRole\b")),
+    ("only_admin", re.compile(r"\bonlyAdmin\b")),
+    ("non_reentrant", re.compile(r"\bnonReentrant\b")),
+    ("when_not_paused", re.compile(r"\bwhenNotPaused\b")),
+    ("auth_guard", re.compile(r"\b(?:requireAuth|ensureAuth|isAuthenticated|verifyToken|authenticate(?:d)?|authMiddleware|requireRole|requirePermission|checkPermission|canAccess|authorize)\b")),
+    ("csrf", re.compile(r"\b(?:csrf\w*|CSRF\w*|csurf)\b")),
+    ("rate_limit", re.compile(r"\b(?:rateLimit\w*|rate_limit\w*|throttle\w*|Throttler\w*)\b")),
+    ("sanitize", re.compile(r"\b(?:sanitize\w*|escapeHtml|escape\w*)\b")),
+    ("validate", re.compile(r"\bvalidate\w*\b")),
+    ("security_headers", re.compile(r"\bhelmet\s*\(|Content-Security-Policy|Strict-Transport-Security|X-Frame-Options|X-Content-Type-Options|Referrer-Policy")),
+    ("cors", re.compile(r"\bcors\s*\(|allow_origins|Access-Control-Allow-Origin")),
+    ("workflow_permissions", re.compile(r"^\s*permissions\s*:")),
+    ("tls_verify", re.compile(r"verify\s*=\s*True|rejectUnauthorized\s*:\s*true")),
+]
+ENTRY_POINT_RE = re.compile(
+    r"@\w+\.(?:route|get|post|put|patch|delete)\(|"
+    r"\b(?:app|router|server)\.(?:get|post|put|patch|delete|use)\(|"
+    r"\burlpatterns\b|\bpath\(\s*['\"]|\bexpose\s*:|\badd_url_rule\b|"
+    r"\bregister_route\b|\b#[_[]?\[?route\]?|@(?:Get|Post|Put|Delete|Patch)Mapping\b|"
+    r"\bhttp\.HandleFunc\(|\bHandleFunc\("
+)
 
 STATUS_LABELS = {
     "A": "added",
@@ -58,13 +152,15 @@ STATUS_LABELS = {
 # git helpers
 # --------------------------------------------------------------------------
 
-def run_git(repo, args, input_bytes=None):
+def run_git(repo, args, input_bytes=None, timeout=None):
     """Run a git command in `repo`. Returns (returncode, stdout, stderr) as text."""
     cmd = ["git", "-C", str(repo), "-c", "core.quotepath=false", *args]
     try:
-        proc = subprocess.run(cmd, input=input_bytes, capture_output=True)
+        proc = subprocess.run(cmd, input=input_bytes, capture_output=True, timeout=timeout)
     except FileNotFoundError:
         return 127, "", "git executable not found on PATH"
+    except subprocess.TimeoutExpired:
+        return 124, "", "git command timed out"
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
     return proc.returncode, out, err
@@ -490,6 +586,12 @@ rule("SC010", "smart-contracts", "review", "Initializer function touched - check
 rule("SC011", "smart-contracts", "review", "Low-level .call without value - verify target and success check",
      r"\.call\s*\(\s*", exts=SOL_EXTS)
 rule("SC012", "smart-contracts", "info", "Signature verification / permit logic changed", r"\b(?:ECDSA|ecrecover|permit|isValidSignature)\b", exts=SOL_EXTS)
+rule("SC013", "smart-contracts", "info", "New externally callable function - verify access control matches sibling functions",
+     r"\bfunction\s+[A-Za-z_]\w*\s*\([^)]*\)[^{;]*\b(?:public|external)\b(?![^;{]*\b(?:view|pure)\b)", exts=SOL_EXTS)
+rule("SC014", "smart-contracts", "review", "Proxy storage gap / layout marker changed - verify upgrade storage compatibility",
+     r"\b__gap\b|\bERC7201\w*|\bstorage\s+layout\b", exts=SOL_EXTS)
+rule("SC015", "smart-contracts", "review", "Contract upgrade entrypoint touched - verify upgrade authorization and storage layout",
+     r"\b(?:_authorizeUpgrade|_upgradeTo|_upgradeToAndCall|upgradeTo|upgradeToAndCall|upgradeAndCall)\s*\(", exts=SOL_EXTS)
 
 # --- removed security controls ---------------------------------------------
 rule("RM001", "removed-control", "review", "Access-control check or modifier removed on this line",
@@ -528,6 +630,167 @@ def mask_snippet(text, match, mask_group):
     if start < 0 or end < 0:
         return text
     return text[:start] + "[REDACTED]" + text[end:]
+
+
+# --------------------------------------------------------------------------
+# entropy-based secret detection & removed-secret hints
+# --------------------------------------------------------------------------
+
+def shannon_entropy(value):
+    if not value:
+        return 0.0
+    length = len(value)
+    counts = {}
+    for ch in value:
+        counts[ch] = counts.get(ch, 0) + 1
+    import math
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def entropy_candidate(text):
+    """Return a high-entropy token on a line that also mentions a secret keyword."""
+    if not SECRET_KEYWORD_RE.search(text):
+        return None
+    for m in ENTROPY_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if PLACEHOLDER_RE.search(tok):
+            continue
+        if tok.isalpha() or tok.isdigit():
+            continue
+        if UUID_RE.match(tok):
+            continue
+        if re.fullmatch(r"[a-z_]+", tok):
+            continue
+        if tok.count("_") >= 3 and not any(ch.isdigit() for ch in tok):
+            continue
+        low = tok.lower()
+        if any(p in low for p in ("example", "placeholder", "changeme", "your_", "dummy", "sample", "redacted", "xxxx")):
+            continue
+        ent = shannon_entropy(tok)
+        if ENTROPY_HEX_RE.match(tok):
+            if len(tok) < 32 or ent < 3.0:
+                continue
+        else:
+            if len(tok) < 24 or ent < 4.0:
+                continue
+            classes = sum([
+                any(c.islower() for c in tok),
+                any(c.isupper() for c in tok),
+                any(c.isdigit() for c in tok),
+                any(c in "+/=-_" for c in tok),
+            ])
+            if classes < 3:
+                continue
+        return tok
+    return None
+
+
+def mask_entropy_token(text, token):
+    return text.replace(token, "[REDACTED]", 1)
+
+
+def redact_secret_text(text):
+    """Best-effort redaction of secret-like values and high-entropy tokens in free text."""
+    if not text:
+        return text
+    out = text
+    secret_rules = [r for r in SIGNAL_RULES if r["id"] in HISTORY_SECRET_RULE_IDS and r["where"] == "added"]
+    for r in secret_rules:
+        spans = []
+        for m in r["pattern"].finditer(out):
+            if r["accept"] is not None and not r["accept"](m):
+                continue
+            try:
+                start, end = m.span(r["mask_group"])
+            except (IndexError, TypeError):
+                start, end = m.span(0)
+            if start >= 0 and end >= start:
+                spans.append((start, end))
+        for start, end in sorted(spans, reverse=True):
+            out = out[:start] + "[REDACTED]" + out[end:]
+    if ENTROPY_TOKEN_RE.search(out):
+        tok = entropy_candidate(out)
+        if tok:
+            out = mask_entropy_token(out, tok)
+    return out
+
+
+DOC_EXTS = {".md", ".mdx", ".rst", ".txt", ".adoc"}
+
+
+def scan_entropy_secrets(added, untracked_lines, existing_keys):
+    signals = []
+    seen = set()
+    for path, lines in list(added.items()) + list(untracked_lines.items()):
+        norm = path.replace("\\", "/")
+        if SKIP_SIGNAL_PATHS.search(norm):
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        ext = os.path.splitext(base)[1].lower()
+        if ext in DOC_EXTS:
+            continue
+        for lineno, raw_line in lines:
+            key = (path, lineno)
+            if key in existing_keys or key in seen:
+                continue
+            text = raw_line[:MAX_SCAN_LINE_CHARS]
+            tok = entropy_candidate(text)
+            if not tok:
+                continue
+            snippet = mask_entropy_token(text, tok).strip()
+            if len(snippet) > MAX_SNIPPET_CHARS:
+                snippet = snippet[: MAX_SNIPPET_CHARS - 1] + "..."
+            seen.add(key)
+            signals.append({
+                "rule": "SS013",
+                "category": "secrets",
+                "hint": "review",
+                "path": path,
+                "line": lineno,
+                "side": "added",
+                "message": "High-entropy string near a secret-like keyword - verify it is not a live token/secret",
+                "snippet": snippet,
+            })
+    return signals
+
+
+def scan_removed_secret_signals(removed):
+    """Flag secret-like values deleted in this change: still require rotation/revocation."""
+    signals = []
+    secret_rules = [r for r in SIGNAL_RULES if r["id"] in HISTORY_SECRET_RULE_IDS and r["where"] == "added"]
+    for path, lines in removed.items():
+        norm = path.replace("\\", "/")
+        if SKIP_SIGNAL_PATHS.search(norm):
+            continue
+        base = norm.rsplit("/", 1)[-1]
+        ext = os.path.splitext(base)[1].lower()
+        if base.lower().startswith("dockerfile"):
+            ext = ".dockerfile"
+        for lineno, raw_line in lines:
+            text = raw_line[:MAX_SCAN_LINE_CHARS]
+            for r in secret_rules:
+                if r["exts"] is not None and ext not in r["exts"]:
+                    continue
+                m = r["pattern"].search(text)
+                if not m:
+                    continue
+                if r["accept"] is not None and not r["accept"](m):
+                    continue
+                snippet = mask_snippet(text, m, r["mask_group"]).strip()
+                if len(snippet) > MAX_SNIPPET_CHARS:
+                    snippet = snippet[: MAX_SNIPPET_CHARS - 1] + "..."
+                signals.append({
+                    "rule": r["id"],
+                    "category": "secrets",
+                    "hint": "info",
+                    "path": path,
+                    "line": lineno,
+                    "side": "removed",
+                    "message": f"Removed secret-like value ({r['message']}) - confirm it was rotated/revoked",
+                    "snippet": snippet,
+                })
+                break
+    return signals
 
 
 def scan_signals(code_files, added, removed, untracked_lines):
@@ -617,6 +880,810 @@ def scan_signals(code_files, added, removed, untracked_lines):
                 "snippet": "",
             })
     return signals
+
+
+# --------------------------------------------------------------------------
+# dependency analysis (new packages, loose specs, typosquatting, lockfile)
+# --------------------------------------------------------------------------
+
+def read_repo_text(repo, relpath, max_bytes=5_000_000):
+    try:
+        p = repo / relpath
+        if not p.is_file() or p.stat().st_size > max_bytes:
+            return None
+        data = p.read_bytes()
+        if b"\0" in data[:4096]:
+            return None
+        return data.decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def read_file_text(repo, relpath, ref=None, max_bytes=5_000_000):
+    """Read a repo file from the reviewed snapshot (`ref`) or the working tree."""
+    if not ref:
+        return read_repo_text(repo, relpath, max_bytes=max_bytes)
+    rc, out, _ = run_git(repo, ["show", f"{ref}:{relpath}"], timeout=15)
+    if rc != 0 or len(out) > max_bytes:
+        return None
+    return out
+
+
+def _osa_distance(a, b, limit=1):
+    """Optimal string alignment distance with early cutoff."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    la, lb = len(a), len(b)
+    prev2 = None
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[lb]
+
+
+def _typosquat_match(name, ecosystem):
+    if ecosystem not in ("npm", "pypi") or name.startswith("@"):
+        return None
+    lower = name.lower()
+    popular = DEP_POPULAR_NPM if ecosystem == "npm" else DEP_POPULAR_PYPI
+    if lower in popular:
+        return None
+    norm = re.sub(r"[-_.]", "", lower)
+    for p in popular:
+        if len(p) < 4:
+            continue
+        if norm == p:
+            return p
+        if len(lower) >= 5 and len(p) >= 4 and abs(len(lower) - len(p)) <= 1:
+            if _osa_distance(lower, p, 1) <= 1:
+                return p
+    return None
+
+
+def _norm_pkg_name(ecosystem, name):
+    if ecosystem == "pypi":
+        return re.sub(r"[-_.]+", "-", name).lower()
+    if ecosystem in ("npm", "cargo"):
+        return name.lower()
+    return name
+
+
+def _parse_manifest_lines(base, lines):
+    """Parse added/removed lines of a dependency manifest into (lineno, name, spec)."""
+    out = []
+    if base == "package.json" or base == "composer.json":
+        pat = re.compile(r'^\s*"(@?[A-Za-z0-9][A-Za-z0-9._/-]*)"\s*:\s*"([^"]+)"')
+        skip_meta = DEP_ROOT_METADATA_KEYS | {"node", "npm", "yarn", "pnpm"}
+        for lineno, raw in lines:
+            m = pat.match(raw)
+            if not m:
+                continue
+            name, spec = m.group(1), m.group(2).strip()
+            if name in skip_meta:
+                continue
+            if not DEP_SPEC_RE.match(spec):
+                continue
+            out.append((lineno, name, spec))
+    elif re.match(r"^requirements.*\.(?:txt|in)$", base, re.I):
+        pat = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*(?:(===|==|~=|!=|>=|<=|>|<|@)\s*([^;#\s]+))?")
+        for lineno, raw in lines:
+            line = raw.strip()
+            if not line or line.startswith(("#", "-", "--")):
+                continue
+            m = pat.match(line)
+            if not m:
+                continue
+            name = m.group(1)
+            op = m.group(2) or ""
+            ver = m.group(3) or ""
+            spec = (op + ver) if op else ""
+            out.append((lineno, name, spec))
+    elif base == "pyproject.toml":
+        meta_keys = {
+            "name", "version", "description", "requires-python", "readme", "license",
+            "authors", "maintainers", "keywords", "classifiers", "homepage", "repository",
+            "documentation", "dependencies", "optional-dependencies", "build-system",
+            "requires", "build-backend", "packages", "include", "exclude", "line-length",
+            "target-version", "pythonpath", "testpaths", "select", "ignore",
+        }
+        pat_pep508 = re.compile(r"""^\s*["']([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*([<>=!~^].*?)["']\s*,?\s*$""")
+        pat_poetry = re.compile(r"""^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*["']([^"']+)["']""")
+        for lineno, raw in lines:
+            m = pat_pep508.match(raw)
+            if m and m.group(1) not in meta_keys:
+                out.append((lineno, m.group(1), m.group(2).strip()))
+                continue
+            m = pat_poetry.match(raw)
+            if m and m.group(1) not in meta_keys and DEP_SPEC_RE.match(m.group(2).strip()):
+                out.append((lineno, m.group(1), m.group(2).strip()))
+    elif base == "Cargo.toml":
+        meta_keys = {
+            "name", "version", "edition", "rust-version", "authors", "license",
+            "license-file", "description", "repository", "homepage", "documentation",
+            "readme", "keywords", "categories", "workspace", "members", "resolver",
+            "default-members", "exclude", "include", "build", "links", "publish",
+            "path", "proc-macro", "crate-type",
+        }
+        pat_simple = re.compile(r"""^\s*([A-Za-z0-9_-]+)\s*=\s*["']([^"']+)["']""")
+        pat_table = re.compile(r"""^\s*([A-Za-z0-9_-]+)\s*=\s*\{([^}]*)\}""")
+        for lineno, raw in lines:
+            m = pat_table.match(raw)
+            if m and m.group(1) not in meta_keys:
+                body = m.group(2)
+                vm = re.search(r"""version\s*=\s*["']([^"']+)["']""", body)
+                if vm:
+                    out.append((lineno, m.group(1), vm.group(1)))
+                elif re.search(r"\bgit\s*=", body):
+                    out.append((lineno, m.group(1), "git"))
+                continue
+            m = pat_simple.match(raw)
+            if m and m.group(1) not in meta_keys:
+                spec = m.group(2).strip()
+                if DEP_SPEC_RE.match(spec):
+                    out.append((lineno, m.group(1), spec))
+    elif base == "go.mod":
+        pat = re.compile(r"^\s*(?:require\s+)?([a-z0-9][a-z0-9.-]*\.[a-z]{2,}/[^\s]+)\s+(v[0-9][^\s]*)")
+        for lineno, raw in lines:
+            m = pat.match(raw)
+            if m:
+                out.append((lineno, m.group(1), m.group(2)))
+    elif base == "Gemfile":
+        pat = re.compile(r"""^\s*gem\s+["']([^"']+)["'](?:\s*,\s*["']([^"']+)["'])?""")
+        for lineno, raw in lines:
+            m = pat.match(raw)
+            if m:
+                out.append((lineno, m.group(1), m.group(2) or ""))
+    return out
+
+
+def _manifest_ecosystem(base):
+    if base in ("package.json", "composer.json"):
+        return "npm" if base == "package.json" else "composer"
+    if re.match(r"^requirements.*\.(?:txt|in)$", base, re.I) or base == "pyproject.toml":
+        return "pypi"
+    if base == "Cargo.toml":
+        return "cargo"
+    if base == "go.mod":
+        return "go"
+    if base == "Gemfile":
+        return "gem"
+    return None
+
+
+def _find_lockfile(repo, manifest_path, ecosystem, review_ref=None):
+    names = {
+        "npm": ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"],
+        "pypi": ["poetry.lock", "uv.lock", "Pipfile.lock", "requirements.lock"],
+        "cargo": ["Cargo.lock"],
+        "go": ["go.sum"],
+        "gem": ["Gemfile.lock"],
+        "composer": ["composer.lock"],
+    }.get(ecosystem, [])
+    if not names:
+        return None, None
+    parent = manifest_path.rsplit("/", 1)[0] if "/" in manifest_path else ""
+    for base in names:
+        cand = f"{parent}/{base}" if parent else base
+        text = read_file_text(repo, cand, review_ref)
+        if text is not None:
+            return cand, text
+        if parent:
+            text = read_file_text(repo, base, review_ref)
+            if text is not None:
+                return base, text
+    return None, None
+
+
+def _pkg_in_lockfile(name, lockfile_text, ecosystem):
+    esc = re.escape(name)
+    if ecosystem == "npm":
+        return bool(
+            re.search(r'"node_modules/' + esc + r'"', lockfile_text)
+            or re.search(r'(?:^|\n)\s*["\']?' + esc + r'@', lockfile_text)
+            or re.search(r'"' + esc + r'"\s*:\s*"', lockfile_text)
+        )
+    if ecosystem == "pypi":
+        return bool(
+            re.search(r'(?im)^\s*name\s*=\s*["\']?' + esc + r'["\']?\s*$', lockfile_text)
+            or re.search(r'(?im)^\s*["\']?' + esc + r'["\']?\s*==', lockfile_text)
+            or re.search(r'(?i)["\']' + esc + r'["\']\s*:\s*\{', lockfile_text)
+        )
+    if ecosystem == "cargo":
+        return bool(re.search(r'(?im)^\s*name\s*=\s*["\']' + esc + r'["\']', lockfile_text))
+    if ecosystem == "go":
+        return (name + " ") in lockfile_text
+    if ecosystem == "gem":
+        return bool(re.search(r'(?m)^\s+' + esc + r' \(', lockfile_text))
+    if ecosystem == "composer":
+        return bool(re.search(r'"' + esc + r'"\s*:\s*\{', lockfile_text))
+    return False
+
+
+def analyze_dependencies(repo, files, added, removed, review_ref=None):
+    """Detect new dependencies and emit supply-chain hints. Returns (meta, signals)."""
+    meta = {"manifests": [], "added": [], "truncated": False}
+    dep_signals = []
+
+    manifests = []
+    for f in files:
+        base = f["path"].replace("\\", "/").rsplit("/", 1)[-1]
+        if _manifest_ecosystem(base):
+            manifests.append(f["path"])
+    meta["manifests"] = sorted(manifests)
+
+    seen_new = set()
+    for manifest in meta["manifests"]:
+        norm = manifest.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        eco = _manifest_ecosystem(base)
+        added_parsed = _parse_manifest_lines(base, added.get(manifest, []))
+        removed_parsed = _parse_manifest_lines(base, removed.get(manifest, []))
+        removed_names = {_norm_pkg_name(eco, n) for _, n, _ in removed_parsed}
+        lockfile_path, lockfile_text = _find_lockfile(repo, norm, eco, review_ref)
+
+        for lineno, name, spec in added_parsed:
+            norm_name = _norm_pkg_name(eco, name)
+            if norm_name in removed_names:
+                continue
+            key = (norm, norm_name)
+            if key in seen_new:
+                continue
+            seen_new.add(key)
+            if len(meta["added"]) >= MAX_DEPENDENCIES:
+                meta["truncated"] = True
+                break
+            flags = []
+            s = (spec or "").strip()
+            unpinned = (
+                not s or s in ("*", "latest", "x", "X") or s.startswith(">")
+                or s.startswith("git+") or s.startswith("git://") or s.startswith("http://")
+                or s.startswith("https://") or s.startswith("github:") or s.startswith("file:")
+                or s.startswith("link:") or s == "git"
+            )
+            typo = _typosquat_match(name, eco)
+            in_lock = None
+            if lockfile_text is not None:
+                in_lock = _pkg_in_lockfile(name, lockfile_text, eco)
+
+            entry = {
+                "ecosystem": eco, "name": name, "spec": spec, "file": norm, "line": lineno,
+                "flags": flags, "lockfile": lockfile_path, "in_lockfile": in_lock,
+            }
+            snippet_dep = redact_secret_text(f"{name} {spec}".strip())[:MAX_SNIPPET_CHARS]
+
+            def add_dep_signal(rule_id, hint, message):
+                dep_signals.append({
+                    "rule": rule_id, "category": "supply-chain", "hint": hint, "path": norm,
+                    "line": lineno, "side": "added", "message": message, "snippet": snippet_dep,
+                })
+
+            if unpinned:
+                flags.append("unpinned/remote")
+                add_dep_signal("DEP003", "review",
+                               f"New dependency uses a loose or remote version spec: {name} ({spec or 'no version'})")
+            if typo:
+                flags.append("possible-typosquat:" + typo)
+                add_dep_signal("DEP004", "high",
+                               f"New dependency name closely resembles popular package '{typo}': {name}")
+            if in_lock is False:
+                flags.append("missing-in-lockfile:" + (lockfile_path or ""))
+                add_dep_signal("DEP005", "review",
+                               f"New dependency not found in {lockfile_path}: {name} - lockfile may be stale or out of sync")
+            flags.insert(0, "new")
+            add_dep_signal("DEP002", "info", f"New dependency added: {name} ({spec or 'no version'}) - verify it is expected and maintained")
+            meta["added"].append(entry)
+        if meta["truncated"]:
+            break
+    return meta, dep_signals
+
+
+def analyze_controls(repo, files, added, removed, untracked_lines, existing_rm_keys, review_ref=None):
+    """Inventory security controls added/removed between the old and new file text."""
+    meta = {"removed": [], "added": [], "truncated": False}
+    control_signals = []
+    file_status = {f["path"]: f["status"] for f in files}
+    added_all = {}
+    for src in (added, untracked_lines):
+        for path, lines in src.items():
+            added_all.setdefault(path, []).extend(lines)
+
+    paths = sorted(set(removed) | set(added_all))
+    for path in paths:
+        norm = path.replace("\\", "/")
+        if SKIP_SIGNAL_PATHS.search(norm):
+            continue
+        rem_lines = removed.get(path, [])
+        add_lines = added_all.get(path, [])
+        if not rem_lines and not add_lines:
+            continue
+        rem_names = {}
+        for lineno, raw in rem_lines:
+            text = raw[:MAX_SCAN_LINE_CHARS]
+            for cname, pattern in CONTROL_RULES:
+                if pattern.search(text):
+                    rem_names.setdefault(cname, (lineno, text))
+        if not rem_names:
+            continue
+        add_names = set()
+        add_hits = {}
+        for lineno, raw in add_lines:
+            text = raw[:MAX_SCAN_LINE_CHARS]
+            for cname, pattern in CONTROL_RULES:
+                if pattern.search(text):
+                    add_names.add(cname)
+                    add_hits.setdefault(cname, (lineno, text))
+        removed_only = set(rem_names) - add_names
+        if removed_only:
+            status = file_status.get(path, "M")
+            if status == "D":
+                new_text = ""
+            else:
+                new_text = read_file_text(repo, norm, review_ref)
+            if new_text is not None:
+                for cname in sorted(removed_only):
+                    if any(p.search(new_text) for n, p in CONTROL_RULES if n == cname):
+                        continue
+                    lineno, raw = rem_names[cname]
+                    snippet = redact_secret_text(raw.strip())[:MAX_SNIPPET_CHARS]
+                    if len(meta["removed"]) >= MAX_CONTROL_ENTRIES:
+                        meta["truncated"] = True
+                        break
+                    meta["removed"].append({"path": norm, "line": lineno, "control": cname, "snippet": snippet})
+                    if (norm, lineno) not in existing_rm_keys:
+                        control_signals.append({
+                            "rule": "RM004", "category": "removed-control", "hint": "review",
+                            "path": norm, "line": lineno, "side": "removed",
+                            "message": f"Security control no longer present in file: {cname}",
+                            "snippet": snippet,
+                        })
+        added_only = add_names - set(rem_names)
+        for cname in sorted(added_only):
+            lineno, raw = add_hits[cname]
+            if len(meta["added"]) >= MAX_CONTROL_ENTRIES:
+                meta["truncated"] = True
+                break
+            meta["added"].append({
+                "path": norm, "line": lineno, "control": cname,
+                "snippet": redact_secret_text(raw.strip())[:MAX_SNIPPET_CHARS],
+            })
+        if meta["truncated"]:
+            break
+    return meta, control_signals
+
+
+# --------------------------------------------------------------------------
+# reachability (changed symbols -> callers / entry points)
+# --------------------------------------------------------------------------
+
+JS_EXTS_LC = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
+JVM_EXTS_LC = {".java", ".kt", ".kts", ".cs", ".swift", ".scala"}
+DEF_RULES = [
+    ({".py", ".pyi"}, re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\("), "function"),
+    ({".py", ".pyi"}, re.compile(r"^\s*class\s+([A-Za-z_]\w*)\b"), "class"),
+    (JS_EXTS_LC, re.compile(r"\bfunction\s+([A-Za-z_$][\w$]*)\s*\("), "function"),
+    (JS_EXTS_LC, re.compile(r"\bclass\s+([A-Za-z_$][\w$]*)\b"), "class"),
+    (JS_EXTS_LC, re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"), "function"),
+    ({".sol", ".vy", ".move", ".cairo"}, re.compile(r"\bfunction\s+([A-Za-z_]\w*)\s*\("), "function"),
+    ({".sol"}, re.compile(r"\b(?:contract|library|interface)\s+([A-Za-z_]\w*)\b"), "contract"),
+    ({".go"}, re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\("), "function"),
+    ({".rs"}, re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\s*[<(]"), "function"),
+    ({".rb"}, re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)"), "function"),
+    ({".php"}, re.compile(r"\bfunction\s+([A-Za-z_]\w*)\s*\("), "function"),
+    (JVM_EXTS_LC, re.compile(r"^\s*(?:public|protected)\s+(?:static\s+|final\s+|abstract\s+|async\s+|override\s+)*(?:[\w<>\[\],.?\s]+\s+)?([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:throws[^{]+)?\{?\s*$"), "method"),
+]
+
+
+def extract_changed_symbols(files, added, untracked_lines):
+    cats_by_path = {f["path"]: f.get("categories", []) for f in files}
+    all_lines = {}
+    for src in (added, untracked_lines):
+        for path, lines in src.items():
+            all_lines.setdefault(path, []).extend(lines)
+    symbols = []
+    seen = set()
+    for path in sorted(all_lines):
+        norm = path.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1]
+        ext = os.path.splitext(base)[1].lower()
+        if ext not in REACHABILITY_EXTS:
+            continue
+        cats = cats_by_path.get(path, [])
+        if "docs" in cats or "tests" in cats:
+            continue
+        for lineno, raw in sorted(all_lines[path], key=lambda x: x[0]):
+            text = raw[:MAX_SCAN_LINE_CHARS]
+            for exts, pattern, kind in DEF_RULES:
+                if ext not in exts:
+                    continue
+                m = pattern.search(text)
+                if not m:
+                    continue
+                name = m.group(1)
+                if len(name) < 3 or name.lower() in SYMBOL_STOPLIST or name.startswith("__"):
+                    continue
+                if ext in (".py", ".pyi") and name.startswith("test_"):
+                    continue
+                key = (name, path, lineno)
+                if key in seen:
+                    continue
+                seen.add(key)
+                symbols.append({"name": name, "kind": kind, "defined_in": path, "line": lineno})
+                break
+    truncated = len(symbols) > MAX_REACHABILITY_SYMBOLS
+    return symbols[:MAX_REACHABILITY_SYMBOLS], truncated
+
+
+def _nearby_entry_point(repo, relpath, line, window=15, search_ref=None):
+    """True when a route/decorator entry-point marker sits near the reference line."""
+    text = read_file_text(repo, relpath, search_ref, max_bytes=1_000_000)
+    if not text:
+        return False
+    lines = text.splitlines()
+    start = max(0, line - window - 1)
+    end = min(len(lines), line + window)
+    for candidate in lines[start:end]:
+        if ENTRY_POINT_RE.search(candidate):
+            return True
+    return False
+
+
+def collect_reachability(repo, files, added, untracked_lines, warnings, enabled=True, search_ref=None):
+    meta = {"enabled": bool(enabled), "symbols": [], "truncated": False}
+    if not enabled:
+        meta["skipped_reason"] = "disabled by --no-reachability"
+        return meta
+    symbols, symbols_truncated = extract_changed_symbols(files, added, untracked_lines)
+    meta["truncated"] = symbols_truncated
+    if not symbols:
+        return meta
+    for sym in symbols:
+        name = sym["name"]
+        if search_ref:
+            grep_args = ["grep", "-n", "-I", "-w", "-F", "-e", name, search_ref, "--"]
+        else:
+            grep_args = ["grep", "--untracked", "-n", "-I", "-w", "-F", "-e", name, "--"]
+        rc, out, err = run_git(repo, grep_args, timeout=20)
+        refs = []
+        total = 0
+        has_entry = False
+        if rc not in (0, 1):
+            warnings.append(f"Reachability search failed for `{name}`: {err.strip()[:160]}")
+        elif rc == 0:
+            for line in out.splitlines():
+                m = re.match(r"^(.*?):(\d+):(.*)$", line)
+                if not m:
+                    continue
+                rpath, rline, rtext = m.group(1), int(m.group(2)), m.group(3)
+                rnorm = rpath.replace("\\", "/")
+                if SKIP_SIGNAL_PATHS.search(rnorm):
+                    continue
+                rext = os.path.splitext(rnorm.rsplit("/", 1)[-1])[1].lower()
+                if rext in DOC_EXTS:
+                    continue
+                if rnorm == sym["defined_in"] and rline == sym["line"]:
+                    continue
+                total += 1
+                is_entry = bool(ENTRY_POINT_RE.search(rtext))
+                if not is_entry and len(refs) < MAX_REFS_PER_SYMBOL:
+                    is_entry = _nearby_entry_point(repo, rnorm, rline, search_ref=search_ref)
+                if is_entry:
+                    has_entry = True
+                if len(refs) < MAX_REFS_PER_SYMBOL:
+                    snippet = redact_secret_text(rtext.strip())[:140]
+                    refs.append({
+                        "path": rnorm, "line": rline, "snippet": snippet,
+                        "entry_point": is_entry, "same_file": rnorm == sym["defined_in"],
+                    })
+        out_sym = dict(sym)
+        out_sym.update({
+            "references": refs,
+            "total_references": total,
+            "truncated": total > len(refs),
+            "has_entry_point": has_entry,
+        })
+        meta["symbols"].append(out_sym)
+    return meta
+
+
+# --------------------------------------------------------------------------
+# attribution (git blame for changed lines)
+# --------------------------------------------------------------------------
+
+def _blame_ranges(lines, max_gap=20, max_span=200, max_ranges=20):
+    ordered = sorted(set(l for l in lines if l and l > 0))
+    if not ordered:
+        return []
+    ranges = []
+    start = prev = ordered[0]
+    for ln in ordered[1:]:
+        if ln - prev <= max_gap and (ln - start + 1) <= max_span:
+            prev = ln
+        else:
+            ranges.append((start, prev))
+            if len(ranges) >= max_ranges:
+                return ranges
+            start = prev = ln
+    ranges.append((start, prev))
+    return ranges[:max_ranges]
+
+
+def _blame_file(repo, path, needed_lines):
+    result = {}
+    for start, end in _blame_ranges(needed_lines):
+        rc, out, _ = run_git(repo, [
+            "blame", "--line-porcelain", "-L", f"{start},{end}", "--", path,
+        ], timeout=20)
+        if rc != 0:
+            continue
+        cur_final = 0
+        cur_count = 1
+        info = {}
+        for raw in out.splitlines():
+            hm = re.match(r"^([0-9a-f]{40,64}) (\d+) (\d+)(?: (\d+))?$", raw)
+            if hm:
+                sha = hm.group(1)
+                cur_final = int(hm.group(3))
+                cur_count = int(hm.group(4) or 1)
+                if set(sha) == {"0"}:
+                    info = {"commit": None, "author": None, "date": None, "summary": None, "uncommitted": True}
+                else:
+                    info = {"commit": sha[:12], "author": None, "date": None, "summary": None, "uncommitted": False}
+                continue
+            if raw.startswith("\t"):
+                for off in range(cur_count):
+                    result[cur_final + off] = dict(info)
+                continue
+            if raw.startswith("author "):
+                info["author"] = raw[7:].strip()[:80]
+            elif raw.startswith("author-time "):
+                try:
+                    ts = int(raw.split(" ", 1)[1].strip())
+                    info["date"] = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+                except ValueError:
+                    pass
+            elif raw.startswith("summary "):
+                info["summary"] = raw[8:].strip()[:120]
+    return result
+
+
+def attribute_signals(repo, signals, untracked_paths, warnings, enabled=True):
+    if not enabled:
+        return
+    by_path = {}
+    for sig in signals:
+        path = sig.get("path", "")
+        line = sig.get("line") or 0
+        if sig.get("side") == "added" and line > 0 and not path.startswith("("):
+            by_path.setdefault(path, set()).add(line)
+    if not by_path:
+        return
+    if len(by_path) > MAX_BLAME_FILES:
+        warnings.append(f"Commit attribution limited to the first {MAX_BLAME_FILES} changed files.")
+    paths = sorted(by_path)[:MAX_BLAME_FILES]
+    per_path = {}
+    for path in paths:
+        if path in untracked_paths:
+            per_path[path] = {}
+            continue
+        try:
+            per_path[path] = _blame_file(repo, path, by_path[path])
+        except Exception as exc:  # noqa: BLE001 - blame is best-effort
+            warnings.append(f"Could not attribute commits for `{path}`: {exc}")
+            per_path[path] = {}
+    for sig in signals:
+        path = sig.get("path", "")
+        line = sig.get("line") or 0
+        if sig.get("side") != "added" or line <= 0:
+            continue
+        if path in untracked_paths:
+            sig["introduced_by"] = {"commit": None, "author": None, "date": None, "summary": None, "uncommitted": True}
+            continue
+        info = per_path.get(path, {}).get(line)
+        if info:
+            sig["introduced_by"] = info
+
+
+# --------------------------------------------------------------------------
+# context file, baseline, gate, PR resolution
+# --------------------------------------------------------------------------
+
+def detect_context(repo):
+    p = repo / CONTEXT_RELPATH
+    try:
+        if p.is_file():
+            return {"found": True, "path": CONTEXT_RELPATH, "bytes": p.stat().st_size}
+    except OSError:
+        pass
+    return {"found": False, "path": None, "bytes": 0}
+
+
+def signal_fingerprint(sig):
+    raw = "|".join([
+        str(sig.get("rule", "")), str(sig.get("side", "")),
+        str(sig.get("path", "")), str(sig.get("snippet", "")),
+    ])
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def load_baseline(repo, args, warnings):
+    meta = {
+        "found": False, "path": None, "active": 0, "matched": 0, "new": 0,
+        "written": False, "disabled_by_flag": bool(getattr(args, "no_baseline", False)),
+    }
+    if getattr(args, "no_baseline", False) and not getattr(args, "write_baseline", None):
+        return set(), meta
+    explicit = getattr(args, "baseline", None)
+    if explicit:
+        bp = Path(explicit)
+        if not bp.is_absolute():
+            bp = (Path.cwd() / bp).resolve()
+        if not bp.exists():
+            raise SystemExit(f"error: baseline file not found: {explicit}")
+    else:
+        bp = repo / BASELINE_FILENAME
+        if not bp.exists():
+            return set(), meta
+    meta["found"] = True
+    try:
+        meta["path"] = str(bp.relative_to(repo)).replace("\\", "/")
+    except ValueError:
+        meta["path"] = str(bp)
+    try:
+        raw = json.loads(bp.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"Baseline could not be parsed ({meta['path']}): {exc}. Continuing without baseline.")
+        return set(), meta
+    if not isinstance(raw, dict):
+        warnings.append(f"Baseline ({meta['path']}) must be a JSON object. Continuing without baseline.")
+        return set(), meta
+    if raw.get("version") not in (None, 1):
+        warnings.append(f"Baseline ({meta['path']}) has unsupported version {raw.get('version')!r}; expected 1.")
+    raw_fps = raw.get("fingerprints", [])
+    if not isinstance(raw_fps, list):
+        warnings.append(f"Baseline ({meta['path']}): 'fingerprints' must be a list. Continuing without baseline.")
+        return set(), meta
+    fps = {fp for fp in raw_fps if isinstance(fp, str) and fp}
+    meta["active"] = len(fps)
+    return fps, meta
+
+
+def write_baseline_file(repo, args, active_signals, history_signals):
+    fps = sorted({signal_fingerprint(s) for s in list(active_signals) + list(history_signals)})
+    target = args.write_baseline
+    if not target or target == BASELINE_FILENAME:
+        bp = repo / BASELINE_FILENAME
+    else:
+        bp = Path(target)
+        if not bp.is_absolute():
+            bp = (Path.cwd() / bp).resolve()
+    payload = {
+        "version": 1,
+        "tool": "shadow_scope",
+        "tool_version": VERSION,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "count": len(fps),
+        "fingerprints": fps,
+    }
+    try:
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"error: could not write baseline {bp}: {exc}")
+    try:
+        shown = str(bp.relative_to(repo)).replace("\\", "/")
+    except ValueError:
+        shown = str(bp)
+    meta = {
+        "found": True, "path": shown, "active": len(fps), "matched": len(fps),
+        "new": 0, "written": True, "disabled_by_flag": False,
+    }
+    baseline_set = set(fps)
+    return baseline_set, meta
+
+
+def annotate_baseline(signals, baseline_fps):
+    matched = 0
+    for sig in signals:
+        is_base = signal_fingerprint(sig) in baseline_fps
+        sig["baseline"] = is_base
+        if is_base:
+            matched += 1
+    return matched
+
+
+def compute_gate(fail_on, active_signals, history_signals):
+    gate = {
+        "fail_on": fail_on, "failed": False, "exit_code": 0,
+        "counts": {"high": 0, "review": 0, "info": 0, "baseline_matched": 0},
+    }
+    if fail_on == "none":
+        return gate
+    counts = {"high": 0, "review": 0, "info": 0, "baseline_matched": 0}
+    for sig in list(active_signals) + list(history_signals):
+        if sig.get("baseline"):
+            counts["baseline_matched"] += 1
+            continue
+        hint = sig.get("hint", "info")
+        counts[hint] = counts.get(hint, 0) + 1
+    triggered = counts["high"] > 0 if fail_on == "high" else (counts["high"] + counts["review"]) > 0
+    gate["counts"] = counts
+    gate["failed"] = triggered
+    gate["exit_code"] = EXIT_GATE_FAILED if triggered else 0
+    return gate
+
+
+def run_gh(repo, args):
+    gh = shutil.which("gh") or "gh"
+    try:
+        proc = subprocess.run([gh, *args], cwd=str(repo), capture_output=True)
+    except FileNotFoundError:
+        return 127, "", "gh executable not found on PATH"
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
+
+def resolve_pr(repo, number, warnings):
+    rc, out, err = run_gh(repo, [
+        "pr", "view", str(number), "--json",
+        "number,title,url,author,state,isDraft,baseRefName,headRefName,baseRefOid,headRefOid,body",
+    ])
+    if rc != 0:
+        raise SystemExit("error: could not read PR #%s with gh: %s" % (number, (err.strip() or out.strip() or "unknown error")))
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        raise SystemExit(f"error: unexpected `gh pr view` output for PR #{number}: {exc}")
+    base_ref = data.get("baseRefName") or ""
+    head_ref = data.get("headRefName") or ""
+    base_oid = data.get("baseRefOid") or ""
+    head_oid = data.get("headRefOid") or ""
+    base_commit = None
+    for cand in (base_oid, f"origin/{base_ref}", base_ref):
+        if cand:
+            base_commit = rev_parse(repo, cand)
+            if base_commit:
+                break
+    head_commit = None
+    for cand in (head_oid, f"refs/pull/{number}/head", f"origin/{head_ref}", head_ref):
+        if cand:
+            head_commit = rev_parse(repo, cand)
+            if head_commit:
+                break
+    if not base_commit or not head_commit:
+        raise SystemExit(
+            f"error: PR #{number} base/head commits are not available locally. "
+            f"Run `git fetch origin pull/{number}/head` (and fetch `{base_ref or 'the base branch'}`), "
+            "or use --range/--base instead."
+        )
+    rc, mb, _ = run_git(repo, ["merge-base", base_commit, head_commit])
+    mb = mb.strip() if rc == 0 else ""
+    diff_base = mb or base_commit
+    author = data.get("author")
+    if isinstance(author, dict):
+        author = author.get("login") or author.get("name") or ""
+    body = (data.get("body") or "").strip()
+    body_excerpt = redact_secret_text(body[:600])
+    if len(body) > 600:
+        body_excerpt += "..."
+    pr_meta = {
+        "number": int(data.get("number", number)),
+        "title": (data.get("title") or "").strip()[:200],
+        "url": data.get("url") or "",
+        "author": str(author or ""),
+        "state": data.get("state") or "",
+        "is_draft": bool(data.get("isDraft")),
+        "base_ref": base_ref,
+        "head_ref": head_ref,
+        "base_sha": base_commit,
+        "head_sha": head_commit,
+        "body_excerpt": body_excerpt,
+    }
+    return pr_meta, base_commit, head_commit, diff_base
 
 
 # --------------------------------------------------------------------------
@@ -882,11 +1949,11 @@ def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys
     if history_kind == "range":
         count_args = ["rev-list", "--count", "--no-merges", selector]
         log_args = ["log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
-                    "-n", str(limit), selector, "--"]
+                    "--date=short", "-n", str(limit), selector, "--"]
     else:  # single commit
         count_args = ["rev-list", "--count", "--no-merges", "-n", "1", selector]
         log_args = ["log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
-                    "-n", "1", selector, "--"]
+                    "--date=short", "-n", "1", selector, "--"]
 
     rc, out, err = run_git(repo, count_args)
     if rc != 0:
@@ -907,13 +1974,16 @@ def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys
             "older commits were not scanned (raise --max-history-commits to widen)."
         )
 
-    fmt = "--format=" + HISTORY_MARKER + "%H%x1f%s%x1f%b%x1e"
+    fmt = "--format=" + HISTORY_MARKER + "%H%x1f%s%x1f%b%x1f%an%x1f%ad%x1e"
     rc, text, err = run_git(repo, [*log_args[:-2], fmt, *log_args[-2:]])
     if rc != 0:
         meta["error"] = err.strip()
         return meta
 
-    marker_re = re.compile(re.escape(HISTORY_MARKER) + r"([0-9a-f]{40})\x1f([^\x1f\n]*)\x1f(.*?)\x1e", re.S)
+    marker_re = re.compile(
+        re.escape(HISTORY_MARKER) + r"([0-9a-f]{40})\x1f([^\x1f\n]*)\x1f(.*?)\x1f([^\x1f\n]*)\x1f([^\x1f\n]*)\x1e",
+        re.S,
+    )
     matches = list(marker_re.finditer(text))
     signals = []
     seen = set()  # (rule, path, snippet) across history and the net diff
@@ -944,11 +2014,17 @@ def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys
         }
 
     for idx, m in enumerate(matches):
-        sha, subject, body = m.group(1), m.group(2), m.group(3)
+        sha, subject, body, author, date = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
         end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
         chunk = text[m.end():end]
         short = sha[:12]
         subject_clean = subject.strip()[:120]
+        author_clean = author.strip()[:80]
+        date_clean = date.strip()[:10]
+        attribution = {
+            "commit": short, "author": author_clean or None, "date": date_clean or None,
+            "summary": subject_clean, "uncommitted": False,
+        }
 
         if chunk.strip():
             added_map, _ = parse_unified(chunk)
@@ -961,14 +2037,37 @@ def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys
                 if base.lower().startswith("dockerfile"):
                     ext = ".dockerfile"
                 for lineno, raw_line in lines:
+                    line_matched = False
                     for r in secret_rules:
                         if r["exts"] is not None and ext not in r["exts"]:
                             continue
                         sig = consider(r, path, lineno, raw_line)
                         if sig:
+                            line_matched = True
                             sig["commit"] = short
                             sig["commit_subject"] = subject_clean
+                            sig["commit_author"] = author_clean
+                            sig["commit_date"] = date_clean
+                            sig["introduced_by"] = dict(attribution)
                             signals.append(sig)
+                    if not line_matched and ext not in DOC_EXTS:
+                        text_line = raw_line[:MAX_SCAN_LINE_CHARS]
+                        tok = entropy_candidate(text_line)
+                        if tok:
+                            snippet = mask_entropy_token(text_line, tok).strip()
+                            if len(snippet) > MAX_SNIPPET_CHARS:
+                                snippet = snippet[: MAX_SNIPPET_CHARS - 1] + "..."
+                            key = ("SS013", path, snippet)
+                            if key not in seen and key not in current_keys:
+                                seen.add(key)
+                                signals.append({
+                                    "rule": "SS013", "category": "secrets", "hint": "review",
+                                    "path": path, "line": lineno, "side": "history",
+                                    "message": "High-entropy string near a secret-like keyword - verify it is not a live token/secret",
+                                    "snippet": snippet, "commit": short, "commit_subject": subject_clean,
+                                    "commit_author": author_clean, "commit_date": date_clean,
+                                    "introduced_by": dict(attribution),
+                                })
 
         message_text = (subject + "\n" + body).strip()
         if message_text:
@@ -978,6 +2077,9 @@ def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys
                     if sig:
                         sig["commit"] = short
                         sig["commit_subject"] = subject_clean
+                        sig["commit_author"] = author_clean
+                        sig["commit_date"] = date_clean
+                        sig["introduced_by"] = dict(attribution)
                         signals.append(sig)
 
     signals.sort(key=lambda s: (SIGNAL_ORDER.get(s["hint"], 9), s.get("commit", ""), s["path"], s["line"]))
@@ -1010,14 +2112,33 @@ def collect(args):
     base_label = "HEAD"
     history_kind = None
     history_selector = None
+    pr_meta = None
+    review_ref = None
 
-    if args.range:
+    if getattr(args, "pr", None) is not None:
+        mode = "pr"
+        pr_meta, pr_base, pr_head, diff_base = resolve_pr(repo, args.pr, warnings)
+        head_sha = pr_head
+        base_sha = diff_base
+        diff_spec = [diff_base, pr_head]
+        review_ref = pr_head
+        base_label = f"{pr_meta['base_ref']}@{pr_base[:12]} (merge-base {diff_base[:12]})" if diff_base != pr_base else f"{pr_meta['base_ref']}@{pr_base[:12]}"
+        head_label = f"{pr_meta['head_ref']}@{pr_head[:12]}"
+        history_kind = "range"
+        history_selector = f"{pr_base}..{pr_head}"
+    elif args.range:
         mode = "range"
         diff_spec = [args.range]
         base_label = args.range
         head_label = args.range
         history_kind = "range"
         history_selector = history_selector_for_range(args.range)
+        if "..." in args.range:
+            right = args.range.split("...", 1)[1] or "HEAD"
+            review_ref = rev_parse(repo, right)
+        elif ".." in args.range:
+            right = args.range.split("..", 1)[1] or "HEAD"
+            review_ref = rev_parse(repo, right)
     elif args.commit:
         mode = "commit"
         commit_sha = rev_parse(repo, args.commit)
@@ -1028,6 +2149,7 @@ def collect(args):
         parent = parts[1] if len(parts) > 1 else None
         base_sha = parent if parent else empty_tree(repo)
         diff_spec = [base_sha, commit_sha]
+        review_ref = commit_sha
         head_label = commit_sha[:12] + (f" ({args.commit})" if args.commit != commit_sha else "")
         base_label = parent[:12] if parent else "(root commit / empty tree)"
         history_kind = "commit"
@@ -1161,6 +2283,26 @@ def collect(args):
 
     # --- signals ------------------------------------------------------------
     raw_signals = scan_signals(files, added, removed, untracked_lines)
+    raw_signals.extend(scan_removed_secret_signals(removed))
+
+    existing_secret_lines = {
+        (s["path"], s["line"]) for s in raw_signals
+        if s.get("side") == "added" and s.get("category") == "secrets"
+    }
+    raw_signals.extend(scan_entropy_secrets(added, untracked_lines, existing_secret_lines))
+
+    dependencies, dep_signals = analyze_dependencies(repo, files, added, removed, review_ref=review_ref)
+    raw_signals.extend(dep_signals)
+
+    existing_rm_keys = {
+        (s["path"], s["line"]) for s in raw_signals
+        if s["rule"] in ("RM001", "RM002", "RM003")
+    }
+    controls, control_signals = analyze_controls(
+        repo, files, added, removed, untracked_lines, existing_rm_keys, review_ref=review_ref
+    )
+    raw_signals.extend(control_signals)
+
     raw_signals.sort(key=lambda s: (SIGNAL_ORDER.get(s["hint"], 9), s["path"], s["line"]))
     current_keys = {(s["rule"], s["path"], s["snippet"]) for s in raw_signals if s.get("side") == "added"}
 
@@ -1203,6 +2345,36 @@ def collect(args):
     active_history, ignored_history = split_ignored(history.get("signals", []), ignore_rules)
     history["signals"] = active_history
     history["signals_ignored"] = len(ignored_history)
+
+    # --- attribution (best-effort git blame) --------------------------------
+    attribute_signals(
+        repo, active_current, set(untracked_paths), warnings,
+        enabled=not getattr(args, "no_attribution", False),
+    )
+
+    # --- baseline -----------------------------------------------------------
+    if getattr(args, "write_baseline", None):
+        baseline_fps, baseline_meta = write_baseline_file(repo, args, active_current, active_history)
+        annotate_baseline(active_current, baseline_fps)
+        annotate_baseline(active_history, baseline_fps)
+    else:
+        baseline_fps, baseline_meta = load_baseline(repo, args, warnings)
+        if baseline_meta.get("found"):
+            matched_current = annotate_baseline(active_current, baseline_fps)
+            matched_history = annotate_baseline(active_history, baseline_fps)
+            baseline_meta["matched"] = matched_current + matched_history
+            baseline_meta["new"] = max(0, len(active_current) + len(active_history) - baseline_meta["matched"])
+        else:
+            baseline_meta["new"] = len(active_current) + len(active_history)
+
+    # --- reachability, context, CI gate -------------------------------------
+    reachability = collect_reachability(
+        repo, files, added, untracked_lines, warnings,
+        enabled=not getattr(args, "no_reachability", False),
+        search_ref=review_ref,
+    )
+    context_meta = detect_context(repo)
+    gate = compute_gate(getattr(args, "fail_on", "none"), active_current, active_history)
 
     hint_counts = {"high": 0, "review": 0, "info": 0}
     for s in raw_signals:
@@ -1269,17 +2441,29 @@ def collect(args):
             "signals_review": active_hint_counts.get("review", 0),
             "signals_info": active_hint_counts.get("info", 0),
             "signals_truncated": signals_truncated,
+            "signals_baseline_matched": baseline_meta.get("matched", 0),
             "history_commits_total": history.get("commits_total", 0),
             "history_commits_scanned": history.get("commits_scanned", 0),
             "history_signals": len(history.get("signals", [])),
             "history_signals_ignored": history.get("signals_ignored", 0),
+            "history_signals_baseline_matched": sum(1 for sig in active_history if sig.get("baseline")),
+            "dependencies_added": len(dependencies.get("added", [])),
+            "controls_removed": len(controls.get("removed", [])),
+            "reachability_symbols": len(reachability.get("symbols", [])),
         },
+        "pr": pr_meta,
+        "context": context_meta,
+        "baseline": baseline_meta,
+        "gate": gate,
         "config": config_meta,
         "categories": categories,
         "files": files,
         "signals": signals_out,
         "history": history,
         "ignored_signals": ignored_out,
+        "dependencies": dependencies,
+        "controls": controls,
+        "reachability": reachability,
         "scanners": scanners,
         "warnings": warnings,
     }
@@ -1309,6 +2493,35 @@ def render_markdown(res):
         lines.append(
             f"- Ignore config: `{cfg.get('path')}` ({cfg.get('active', 0)} active rule(s), "
             f"{len(cfg.get('expired', []))} expired, {len(cfg.get('invalid', []))} invalid; signals suppressed: {suppressed})"
+        )
+    lines.append("")
+    pr = res.get("pr")
+    if pr:
+        draft = " (draft)" if pr.get("is_draft") else ""
+        lines.append(f"- PR: #{pr.get('number')} {pr.get('title', '')}{draft} by `{pr.get('author') or 'unknown'}` [{pr.get('state', '')}] - {pr.get('url', '')}")
+        lines.append(f"- PR refs: `{pr.get('base_ref', '')}` ({str(pr.get('base_sha', ''))[:12]}) <- `{pr.get('head_ref', '')}` ({str(pr.get('head_sha', ''))[:12]})")
+    ctx = res.get("context") or {}
+    if ctx.get("found"):
+        lines.append(f"- Project context: `{ctx.get('path')}` ({ctx.get('bytes', 0)} bytes) - reviewer must read it before risk analysis")
+    else:
+        lines.append("- Project context: not found (optional `.security-shadow/context.md`)")
+    base_meta = res.get("baseline") or {}
+    if base_meta.get("written"):
+        lines.append(f"- Baseline: **written** `{base_meta.get('path')}` ({base_meta.get('active', 0)} fingerprint(s)) - all current signals marked baseline")
+    elif base_meta.get("found"):
+        lines.append(
+            f"- Baseline: `{base_meta.get('path')}` ({base_meta.get('active', 0)} active; matched: {base_meta.get('matched', 0)}, new: {base_meta.get('new', 0)})"
+        )
+    else:
+        lines.append("- Baseline: none")
+    gate = res.get("gate") or {}
+    if gate.get("fail_on", "none") != "none":
+        verdict = "FAILED" if gate.get("failed") else "passed"
+        gcounts = gate.get("counts", {})
+        lines.append(
+            f"- CI gate (`--fail-on {gate.get('fail_on')}`): **{verdict}** "
+            f"(high: {gcounts.get('high', 0)}, review: {gcounts.get('review', 0)}, "
+            f"info: {gcounts.get('info', 0)}, baseline-matched skipped: {gcounts.get('baseline_matched', 0)})"
         )
     lines.append(f"- Generated: {res['generated_at']}")
     lines.append(
@@ -1367,15 +2580,24 @@ def render_markdown(res):
         if s["signals_truncated"]:
             lines.append(f"_Showing first {len(res['signals'])} signals._")
         lines.append("")
-        lines.append("| Hint | Rule | Location | Side | Note | Snippet |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append("| Hint | Rule | Location | Side | Commit | Note | Snippet |")
+        lines.append("|---|---|---|---|---|---|---|")
         for sig in res["signals"]:
             loc = f"`{sig['path']}:{sig['line']}`" if sig["line"] else f"`{sig['path']}`"
             snip = sig["snippet"].replace("|", "\\|").replace("`", "'")
             if len(snip) > 90:
                 snip = snip[:89] + "..."
+            commit = ""
+            ib = sig.get("introduced_by")
+            if isinstance(ib, dict):
+                if ib.get("uncommitted"):
+                    commit = "uncommitted"
+                elif ib.get("commit"):
+                    commit = f"`{ib['commit']}`"
+            if sig.get("baseline"):
+                commit = (commit + " (baseline)").strip()
             lines.append(
-                f"| {sig['hint']} | {sig['rule']} | {loc} | {sig['side']} | {sig['message']} | `{snip}` |"
+                f"| {sig['hint']} | {sig['rule']} | {loc} | {sig['side']} | {commit} | {sig['message']} | `{snip}` |"
             )
         lines.append("")
         lines.append("> Hints come from regex matching on added/removed lines. Confirm each in context, discard false positives, and never report a hint as a finding without evidence.")
@@ -1414,13 +2636,109 @@ def render_markdown(res):
                 snip = sig["snippet"].replace("|", "\\|").replace("`", "'")
                 if len(snip) > 90:
                     snip = snip[:89] + "..."
+                commit_cell = f"`{sig.get('commit', '')}`" + (" (baseline)" if sig.get("baseline") else "")
                 lines.append(
-                    f"| `{sig.get('commit', '')}` | {sig['hint']} | {sig['rule']} | {loc} | {sig['message']} | `{snip}` |"
+                    f"| {commit_cell} | {sig['hint']} | {sig['rule']} | {loc} | {sig['message']} | `{snip}` |"
                 )
+
             lines.append("")
             lines.append("> A secret committed and later removed in the same change is still exposed in git history. Verify it and rotate it; deleting the line is not enough.")
         else:
             lines.append("_No secret-like added lines or commit-message tokens found in the scanned commits (heuristic, not a guarantee)._")
+    lines.append("")
+
+    deps = res.get("dependencies") or {}
+    dep_added = deps.get("added") or []
+    lines.append("## Dependencies (manifest diff)")
+    lines.append("")
+    if not deps.get("manifests"):
+        lines.append("_No dependency manifest changed in scope._")
+    else:
+        lines.append("Manifests changed: " + ", ".join(f"`{m}`" for m in deps.get("manifests", [])))
+        if dep_added:
+            lines.append("")
+            if deps.get("truncated"):
+                lines.append(f"_Showing the first {len(dep_added)} new dependencies._")
+                lines.append("")
+            lines.append("| Ecosystem | Package | Spec | Flags | Lockfile | Location |")
+            lines.append("|---|---|---|---|---|---|")
+            for d in dep_added:
+                flags = ", ".join(d.get("flags", []))
+                lock = d.get("lockfile") or "none"
+                if d.get("in_lockfile") is True:
+                    lock += " (present)"
+                elif d.get("in_lockfile") is False:
+                    lock += " (missing)"
+                spec = (d.get("spec") or "").replace("|", "\\|")
+                lines.append(f"| {d.get('ecosystem', '')} | `{d.get('name', '')}` | `{spec}` | {flags} | {lock} | `{d.get('file', '')}:{d.get('line', 0)}` |")
+        else:
+            lines.append("")
+            lines.append("_No new packages detected in changed manifest lines (version-only or removal changes)._")
+        lines.append("")
+        lines.append("> Dependency parsing is line-based and heuristic. Confirm unpinned specs, typosquatting flags, and missing lockfile entries against the package registry before release.")
+    lines.append("")
+
+    ctl = res.get("controls") or {}
+    lines.append("## Security controls inventory")
+    lines.append("")
+    ctl_removed = ctl.get("removed") or []
+    ctl_added = ctl.get("added") or []
+    if not ctl_removed and not ctl_added:
+        lines.append("_No security-control tokens added or removed in the changed lines._")
+    else:
+        if ctl_removed:
+            lines.append("Control tokens no longer present in the changed file:")
+            lines.append("")
+            lines.append("| Control | Location | Removed line |")
+            lines.append("|---|---|---|")
+            for c in ctl_removed:
+                snip = str(c.get("snippet", "")).replace("|", "\\|").replace("`", "'")
+                if len(snip) > 100:
+                    snip = snip[:99] + "..."
+                lines.append(f"| {c.get('control', '')} | `{c.get('path', '')}:{c.get('line', 0)}` | `{snip}` |")
+            lines.append("")
+        if ctl_added:
+            lines.append("New control tokens added in the changed lines:")
+            lines.append("")
+            lines.append("| Control | Location | Added line |")
+            lines.append("|---|---|---|")
+            for c in ctl_added:
+                snip = str(c.get("snippet", "")).replace("|", "\\|").replace("`", "'")
+                if len(snip) > 100:
+                    snip = snip[:99] + "..."
+                lines.append(f"| {c.get('control', '')} | `{c.get('path', '')}:{c.get('line', 0)}` | `{snip}` |")
+            lines.append("")
+        if ctl.get("truncated"):
+            lines.append("_Control inventory truncated; raise review coverage manually if needed._")
+            lines.append("")
+    lines.append("")
+
+    reach = res.get("reachability") or {}
+    lines.append("## Reachability (changed symbols -> references)")
+    lines.append("")
+    if not reach.get("enabled"):
+        lines.append(f"_Skipped: {reach.get('skipped_reason', 'disabled')}._")
+    elif not reach.get("symbols"):
+        lines.append("_No function/class/contract definitions found in the changed lines (heuristic)._")
+    else:
+        if reach.get("truncated"):
+            lines.append(f"_Showing the first {len(reach['symbols'])} changed symbol(s)._")
+            lines.append("")
+        for sym in reach["symbols"]:
+            refs = sym.get("references") or []
+            entry = " | entry point reference" if sym.get("has_entry_point") else ""
+            lines.append(
+                f"- **{sym.get('kind', 'symbol')} `{sym.get('name')}`** defined in `{sym.get('defined_in')}:{sym.get('line')}` "
+                f"- {sym.get('total_references', 0)} reference(s){entry}"
+            )
+            for ref in refs:
+                marker = " **[entry point]**" if ref.get("entry_point") else ""
+                snip = str(ref.get("snippet", "")).replace("`", "'")
+                lines.append(f"  - `{ref.get('path')}:{ref.get('line')}`{marker} - `{snip}`")
+            if sym.get("truncated"):
+                lines.append(f"  - ... (+{sym.get('total_references', 0) - len(refs)} more references)")
+        lines.append("")
+        lines.append("> Reference search is a bounded text grep for changed symbol names. Use it to prioritize reachable entry points, then verify call paths and data flow manually.")
     lines.append("")
 
     ignored = res.get("ignored_signals") or []
@@ -1471,6 +2789,124 @@ def render_markdown(res):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _sarif_level(hint):
+    return {"high": "error", "review": "warning", "info": "note"}.get(hint or "info", "note")
+
+
+def _sarif_rule_id(rule):
+    return "SS/" + str(rule or "UNKNOWN")
+
+
+def _sarif_location(path, line):
+    path = str(path or "")
+    if path == "(commit message)":
+        uri = "commit-message"
+        region = None
+    else:
+        uri = path.replace("\\", "/")
+        region = {"startLine": int(line)} if isinstance(line, int) and line > 0 else None
+    loc = {"physicalLocation": {"artifactLocation": {"uri": uri}}}
+    if region:
+        loc["physicalLocation"]["region"] = region
+    return {"location": loc}
+
+
+def _sarif_result(sig, suppressed=False):
+    rule_id = _sarif_rule_id(sig.get("rule"))
+    msg = f"{sig.get('message', 'Heuristic signal')} (hint: {sig.get('hint', 'info')}, rule {sig.get('rule', '')})"
+    if sig.get("baseline"):
+        msg += " [baseline]"
+    props = {
+        "rule": sig.get("rule"),
+        "hint": sig.get("hint"),
+        "category": sig.get("category"),
+        "side": sig.get("side"),
+        "baseline": bool(sig.get("baseline")),
+    }
+    if sig.get("commit"):
+        props["commit"] = sig.get("commit")
+    if sig.get("commit_subject"):
+        props["commit_subject"] = sig.get("commit_subject")
+    ib = sig.get("introduced_by")
+    if isinstance(ib, dict):
+        props["introduced_by"] = {k: ib.get(k) for k in ("commit", "author", "date", "summary", "uncommitted") if k in ib}
+    result = {
+        "ruleId": rule_id,
+        "level": _sarif_level(sig.get("hint")),
+        "message": {"text": msg},
+        "locations": [_sarif_location(sig.get("path", ""), sig.get("line"))],
+        "properties": props,
+    }
+    snippet = sig.get("snippet")
+    if snippet:
+        result["locations"][0]["location"]["physicalLocation"]["region"] = dict(
+            result["locations"][0]["location"]["physicalLocation"].get("region", {}),
+            snippet={"text": str(snippet)[:200]},
+        )
+    if suppressed:
+        meta = sig.get("ignored") or {}
+        justification = str(meta.get("reason") or "accepted in ignore config")
+        if meta.get("by"):
+            justification += f" (by {meta['by']})"
+        if meta.get("expires"):
+            justification += f" until {meta['expires']}"
+        result["suppressions"] = [{"kind": "external", "justification": justification}]
+    return result
+
+
+def render_sarif(res):
+    """Render active, history, and suppressed heuristic signals as SARIF 2.1.0."""
+    active = list(res.get("signals") or [])
+    hist = (res.get("history") or {}).get("signals") or []
+    suppressed = list(res.get("ignored_signals") or [])
+    all_sigs = active + hist + suppressed
+    rules = {}
+    for sig in all_sigs:
+        rid = _sarif_rule_id(sig.get("rule"))
+        if rid in rules:
+            continue
+        rules[rid] = {
+            "id": rid,
+            "name": f"SecurityShadow_{sig.get('rule', 'UNKNOWN')}",
+            "shortDescription": {"text": sig.get("message", "Security Shadow heuristic signal")[:200]},
+            "defaultConfiguration": {"level": _sarif_level(sig.get("hint"))},
+            "properties": {"category": sig.get("category", ""), "hint": sig.get("hint", "info")},
+        }
+    results = []
+    for sig in active:
+        results.append(_sarif_result(sig, suppressed=False))
+    for sig in hist:
+        results.append(_sarif_result(sig, suppressed=False))
+    for sig in suppressed:
+        r = _sarif_result(sig, suppressed=True)
+        r["properties"]["suppressedByConfig"] = True
+        results.append(r)
+    driver = {
+        "name": "Security Shadow",
+        "version": VERSION,
+        "informationUri": "https://github.com/rahimira2/security-shadow",
+        "rules": list(rules.values()),
+    }
+    run = {
+        "tool": {"driver": driver},
+        "results": results,
+        "properties": {
+            "mode": res.get("mode"),
+            "base": res.get("base"),
+            "head": res.get("head"),
+            "gate": res.get("gate"),
+            "baseline": res.get("baseline"),
+            "pr": res.get("pr"),
+            "note": "Heuristic hints only; verify manually before reporting as findings.",
+        },
+    }
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [run],
+    }
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -1485,17 +2921,31 @@ def build_parser():
     scope.add_argument("--base", metavar="REF", help="Base ref to compare against the working tree.")
     scope.add_argument("--range", metavar="A..B", help="Explicit git diff range, e.g. origin/main...HEAD or v1.0.0..HEAD.")
     scope.add_argument("--commit", metavar="REF", help="Review a single commit (diff against its first parent).")
+    scope.add_argument("--pr", metavar="N", type=int, help="Review a GitHub pull request by number (diff base...head; uses `gh`).")
     scope.add_argument("--staged", action="store_true", help="Only staged changes (git diff --cached).")
     scope.add_argument("--working", action="store_true", help="Only uncommitted changes (working tree vs HEAD + untracked).")
-    p.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
+    out.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 (for GitHub code scanning / CI).")
+    p.add_argument("--fail-on", choices=("none", "high", "review"), default="none",
+                   help="CI gate: exit 3 if active hints at this level remain after ignore config and baseline (default: none).")
     p.add_argument("--max-signals", type=int, default=DEFAULT_MAX_SIGNALS, help="Cap on signals in the output.")
     p.add_argument("--no-history", action="store_true", help="Skip the commit-history secret scan.")
     p.add_argument("--max-history-commits", type=int, default=DEFAULT_MAX_HISTORY_COMMITS,
                    help="Max commits scanned for secrets in history, newest first (default: 100).")
+    p.add_argument("--no-reachability", action="store_true", help="Skip symbol reference / reachability search.")
+    p.add_argument("--no-attribution", action="store_true", help="Skip git blame commit attribution of changed lines.")
     cfg = p.add_mutually_exclusive_group()
     cfg.add_argument("--config", metavar="PATH",
                      help="Path to a .security-shadow.json ignore config (default: <repo>/.security-shadow.json if present).")
     cfg.add_argument("--no-config", action="store_true", help="Ignore any .security-shadow.json config file.")
+    base = p.add_mutually_exclusive_group()
+    base.add_argument("--baseline", metavar="PATH",
+                      help="Path to a baseline JSON file (default: <repo>/.security-shadow.baseline.json if present).")
+    base.add_argument("--no-baseline", action="store_true", help="Ignore any baseline file.")
+    p.add_argument("--write-baseline", metavar="PATH", nargs="?", const=BASELINE_FILENAME, default=None,
+                   help="Write current active signal fingerprints to a baseline file (default: <repo>/.security-shadow.baseline.json). "
+                        "This is the only flag that writes a file.")
     p.add_argument("--version", action="version", version=f"shadow_scope {VERSION}")
     return p
 
@@ -1506,11 +2956,20 @@ def main(argv=None):
     except Exception:
         pass
     args = build_parser().parse_args(argv)
+    if getattr(args, "baseline", None) and getattr(args, "write_baseline", None):
+        raise SystemExit("error: --baseline and --write-baseline cannot be combined")
+    if getattr(args, "write_baseline", None) and getattr(args, "no_baseline", False):
+        raise SystemExit("error: --no-baseline and --write-baseline cannot be combined")
     result = collect(args)
-    if args.json:
+    if getattr(args, "sarif", False):
+        sys.stdout.write(json.dumps(render_sarif(result), indent=2, ensure_ascii=False) + "\n")
+    elif args.json:
         sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     else:
         sys.stdout.write(render_markdown(result))
+    gate = result.get("gate") or {}
+    if gate.get("exit_code"):
+        return int(gate["exit_code"])
     return 0
 
 

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Security Shadow pre-commit hook
+# Blocks the commit (exit 3) when staged changes add high-confidence heuristic
+# signals. Bypass in emergencies with: git commit --no-verify
+#
+# Install: copy to .git/hooks/pre-commit and `chmod +x .git/hooks/pre-commit`.
+# Requires: python3 on PATH and the security-shadow skill (or this script's path).
+
+set -u
+
+SKILL_DIR="${SECURITY_SHADOW_DIR:-$HOME/.claude/skills/security-shadow}"
+SCOPE="$SKILL_DIR/scripts/shadow_scope.py"
+
+if [ ! -f "$SCOPE" ]; then
+  echo "security-shadow: scope script not found at $SCOPE (set SECURITY_SHADOW_DIR)" >&2
+  exit 0
+fi
+
+PY="python3"
+command -v "$PY" >/dev/null 2>&1 || PY="python"
+
+"$PY" "$SCOPE" --staged --fail-on high --no-history
+STATUS=$?
+
+if [ "$STATUS" -eq 3 ]; then
+  echo "" >&2
+  echo "security-shadow: staged changes triggered the high-severity gate. Fix or re-stage, or bypass with --no-verify." >&2
+  exit 1
+elif [ "$STATUS" -ne 0 ]; then
+  echo "security-shadow: scope scan failed (exit $STATUS); run manually for details." >&2
+  exit 0
+fi
+exit 0

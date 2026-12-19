@@ -14,10 +14,17 @@ Copy this structure. Write prose in the user's language; keep code, paths, comma
 | | |
 |---|---|
 | Scope | `<base>` → `<head>` (`<mode>`, N files, +A / -R) |
+| PR | e.g. #42 Add feature.py by `alice` · `base` ← `head` (omit when not a PR) |
+| Project context | `.security-shadow/context.md` reviewed (or: not found — assumptions stated) |
 | Reviewed | `<YYYY-MM-DD>` · commit `<sha>` / branch `<name>` |
 | Language / stack | e.g. Python, Solidity, GitHub Actions |
 | History scan | e.g. 4 of 4 commits scanned (newest first) · 1 history candidate verified/cleared |
 | Suppressions | e.g. `.security-shadow.json`: 1 active rule, 0 expired, 1 suppressed signal (manually reviewed) |
+| Baseline | e.g. `.security-shadow.baseline.json`: 3 known signals skipped, 2 new signals reviewed (or: none) |
+| Dependencies | e.g. 2 new packages in `package.json` (`axios` pinned, `expres` flagged as possible typosquat) — or: none |
+| Controls | e.g. 1 control removed (`login_required` in `views.py`), 1 added (`requireAuth`) — or: none |
+| Reachability | e.g. changed `risky_handler` has 3 references, 1 at route `/run` — or: no symbols found |
+| CI gate | e.g. `--fail-on high`: passed / failed (exit 3) — when run |
 | Scanners run | e.g. `semgrep`, `gitleaks`; gaps: `<tools not installed>` |
 
 ## 1. Summary
@@ -39,7 +46,7 @@ Copy this structure. Write prose in the user's language; keep code, paths, comma
 - **Severity / confidence:** High / High
 - **Category / CWE:** Broken access control (IDOR/BOLA) · CWE-639, CWE-862
 - **Location:** `src/api/users.py:42` (introduced in this change, lines 38–50)
-- **Introduced by:** new route added in hunk `@@ -0,0 +38,13 @@`
+- **Introduced by:** new route added in hunk `@@ -0,0 +38,13 @@` · commit `<sha>` (author/date from collector attribution, or `uncommitted`)
 
 **Root cause.** `export_user()` loads the user by the path parameter `user_id` and returns their data without comparing the target to the authenticated caller or checking the tenant.
 
@@ -183,10 +190,17 @@ The report structure is identical in both languages. Pick the language from the 
 | Regression test | تست regression |
 | Verification | راستی‌آزمایی |
 | Scope | دامنه بررسی |
+| PR | Pull Request |
+| Project context | کانتکست پروژه |
 | Reviewed | تاریخ بررسی |
 | Language / stack | زبان / استک |
 | History scan | اسکن تاریخچه commitها |
 | Suppressions | موارد خاموش‌شده |
+| Baseline | خط پایه (بیس‌لاین) |
+| Dependencies | وابستگی‌ها |
+| Controls | کنترل‌های امنیتی |
+| Reachability | دسترسی‌پذیری (مسیر فراخوانی) |
+| CI gate | دروازه CI |
 | Scanners run | اسکنرهای اجراشده |
 | History candidate | کاندید تاریخچه |
 
@@ -216,6 +230,8 @@ On first use in a Persian report, a short Persian gloss in parentheses is welcom
 | | |
 |---|---|
 | دامنه بررسی | `origin/main...HEAD` (`range`، ۶ فایل، +۱۴۲ / −۹) |
+| کانتکست پروژه | `.security-shadow/context.md` بررسی شد (مدل احراز هویت: JWT؛ چندمستأجری با `tenant_id`) |
+| خط پایه | `.security-shadow.baseline.json`: ۳ سیگنال شناخته‌شده نادیده گرفته شد، ۲ سیگنال جدید بررسی شد |
 | تاریخ بررسی | 2026-12-19 · شاخه `feat/csv-export` · هد `9c41e7a` |
 | اسکنرها | `bandit` اجرا شد؛ نصب‌نشده: `gitleaks`، `semgrep` |
 ```

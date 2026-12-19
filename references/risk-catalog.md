@@ -34,9 +34,9 @@ The most reliable signal is not a scary keyword — it is a control that used to
 - **Secrets committed and removed inside the same change:** the net diff is clean, but the value is in the commits of this change. Check the scope collector's "History secret scan" section and commit messages. A secret added then removed in the same PR is still introduced by this change — mark it High/Critical, mask it, and require rotation/revocation; deleting the commit or squashing is not enough.
 - For blockchain: deployer private keys or mnemonics in scripts, `.env`, hardhat/foundry config, CI, or committed broadcast/keystore files.
 
-**If a real secret is in the diff (or in the history of commits in scope):** mark it Critical/High, mask the value, tell the user to revoke/rotate first (history rewrite alone is not enough), and suggest loading it from a secret manager/env var.
+**If a real secret is in the diff (or in the history of commits in scope):** mark it Critical/High, mask the value, tell the user to revoke/rotate first (history rewrite alone is not enough), and suggest loading it from a secret manager/env var. If the change **removes** a previously committed secret, do not assume the problem is gone — the old value may have been pushed, logged, or cached; confirm rotation/revocation (the scope collector emits an `info` signal on removed secret-like lines for exactly this reason).
 
-**Heuristic signals vs findings:** `shadow_scope.py` flags candidates (including `SS009` for private-key/mnemonic literals in deploy scripts and contracts). Verify each in context; a fixture key used only on an ephemeral local chain may be a false positive, but an ignore rule that hides it must carry a reason and an expiry (`expires`) in `.security-shadow.json`.
+**Heuristic signals vs findings:** `shadow_scope.py` flags candidates — `SS001`–`SS012` pattern rules (including `SS009` for private-key/mnemonic literals in deploy scripts and contracts), `SS013` for high-entropy tokens near a secret keyword (uses Shannon entropy; masked), and removed-secret info hints. Verify each in context; a fixture key used only on an ephemeral local chain may be a false positive, but an ignore rule that hides it must carry a reason and an expiry (`expires`) in `.security-shadow.json`.
 
 **CWEs:** CWE-798 (hardcoded credentials), CWE-522, CWE-532 (secrets in logs), CWE-312 (cleartext storage), CWE-319 (cleartext transmission), CWE-200.
 
@@ -148,6 +148,7 @@ The most reliable signal is not a scary keyword — it is a control that used to
 - Removed packages that were providing security functionality (sanitizer, auth library, rate limiter) or downgraded versions with known CVEs.
 - Python: `requirements.txt` changes, `setup.py`/`pyproject.toml` build hooks, `pickle`/wheel contents, `extras` added. JS: new `scripts` entries, `overrides`/`resolutions`, `bundledDependencies`. Go: `replace` directives, pseudo-versions. Rust: `build.rs`, git deps. Solidity: new imported libraries, remappings pointing to unexpected paths, copied vendored code with changes.
 - Docker base images switched to unverified/`latest`/unpinned digests; new third-party actions/plugins.
+- **Manifest diff checks (automated hints):** new package names (`DEP002`), unpinned/wildcard/remote specs (`DEP003`), typosquat-like names against popular packages (`DEP004`), and manifest entries missing from the lockfile (`DEP005`). Also check install scripts (`postinstall`/`preinstall`, `setup.py`) for new packages, even when the dependency hints came back clean.
 
 **CWEs:** CWE-829, CWE-1104, CWE-1357, CWE-494, CWE-506, CWE-1329.
 
@@ -199,7 +200,7 @@ The most reliable signal is not a scary keyword — it is a control that used to
 
 ## 12. Smart contracts (Solidity / EVM)
 
-Review every changed or added external/public function as an attacker. Read the whole contract and its inheritance, not only the hunk. Use `slither .` / `aderyn .` and Foundry/Hardhat tests when available, but treat tool output as leads.
+Review every changed or added external/public function as an attacker. Read the whole contract and its inheritance, not only the hunk. Use `slither .` / `aderyn .` and Foundry/Hardhat tests when available, but treat tool output as leads. For the full deep-check workflow (proxy storage layout, `__gap`, upgrade authorization, signatures, oracle/economics, deployment) see `references/smart-contract.md`.
 
 **Access control and initialization**
 - New external/public function missing `onlyOwner`/role/`msg.sender` check; `tx.origin` used for auth; unprotected `setOwner`/upgrade/admin setters.
@@ -232,6 +233,7 @@ Review every changed or added external/public function as an attacker. Read the 
 **Tooling and deployment changes**
 - Changes to deployment scripts, constructor args, initializer calldata, admin addresses, proxy admin ownership, upgrade scripts, network configs, or Foundry/Hardhat config weakening checks (`allowUnlimitedContractSize`, `viaIR` changes that hide stack-too-deep, optimizer settings affecting deployed bytecode, fuzz/invariant runs disabled).
 - Removed or weakened existing security tests, invariants, or access-control tests; new contracts with zero tests for critical paths (note as coverage gap).
+- **Automated smart-contract hints:** `SC013` new externally callable function (check access control matches siblings), `SC014` `__gap`/storage-layout marker touched, `SC015` upgrade entrypoint (`_authorizeUpgrade`, `upgradeTo*`) touched, plus earlier `SC*` rules for delegatecall, tx.origin, selfdestruct, unchecked call, signature/permit, etc.
 
 **CWEs / references:** SWC-105 (unprotected function), SWC-106 (unprotected selfdestruct), SWC-112 (delegatecall to untrusted callee), SWC-107 (reentrancy), SWC-104 (unchecked call return), SWC-115 (tx.origin), SWC-120 (weak randomness), SWC-101 (integer overflow), SWC-114 (transaction order dependence), SWC-117/118 (signature issues), CWE-284, CWE-682, CWE-330.
 
@@ -279,5 +281,5 @@ Review every changed or added external/public function as an attacker. Read the 
 | Supply chain / CI/CD | 829, 1357, 506, 94 |
 | Cloud / container misconfiguration | 250, 284, 732, 311 |
 
-Heuristic rule IDs emitted by `shadow_scope.py`: `SS*` secrets, `PI*` injection/web, `AC*` auth/config, `CI*` CI/CD & supply chain, `IA*` containers/IaC, `SC*` smart contracts, `RM*` removed controls, `DEP001` dependency manifest changed.
+Heuristic rule IDs emitted by `shadow_scope.py`: `SS*` secrets (`SS013` entropy), `PI*` injection/web, `AC*` auth/config, `CI*` CI/CD & supply chain, `IA*` containers/IaC, `SC*` smart contracts (`SC013`–`SC015` external function / storage gap / upgrade entrypoint), `RM*` removed controls (`RM004` control token no longer present), `DEP001` dependency manifest changed, `DEP002`–`DEP005` dependency diff checks (new, unpinned, typosquat, lockfile mismatch). Baseline-matched signals are marked `"baseline": true`; ignore-config-suppressed signals are listed separately.
 

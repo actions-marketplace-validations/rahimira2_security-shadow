@@ -1,0 +1,97 @@
+name: Security Shadow Action
+description: Run the Security Shadow scope collector (read-only heuristic signals), optionally gate on severity and emit SARIF.
+author: rahimira2
+branding:
+  icon: eye
+  color: purple
+
+inputs:
+  base:
+    description: Base ref to compare against (default auto-detected; ignored when `range`, `commit`, or `pr` is set).
+    required: false
+    default: ""
+  range:
+    description: Explicit git diff range, e.g. origin/main...HEAD or v1.0.0..HEAD.
+    required: false
+    default: ""
+  commit:
+    description: Review a single commit against its first parent.
+    required: false
+    default: ""
+  pr:
+    description: Review a GitHub pull request number (requires `gh` and local PR refs).
+    required: false
+    default: ""
+  fail-on:
+    description: "CI gate severity: none, high, or review. Exits 3 when the gate trips."
+    required: false
+    default: "none"
+  sarif:
+    description: Emit SARIF 2.1.0 instead of Markdown.
+    required: false
+    default: "false"
+  sarif-file:
+    description: Optional file path for SARIF output (empty prints to the log).
+    required: false
+    default: ""
+  json:
+    description: Emit JSON instead of Markdown.
+    required: false
+    default: "false"
+  args:
+    description: Extra arguments appended to shadow_scope.py (e.g. --no-history --max-signals 300).
+    required: false
+    default: ""
+  python-version:
+    description: Python version used to run the script.
+    required: false
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: Exit code of shadow_scope.py (0 = pass/none, 3 = gate failed, other = error).
+    value: ${{ steps.shadow.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Run Security Shadow
+      id: shadow
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_RANGE: ${{ inputs.range }}
+        INPUT_COMMIT: ${{ inputs.commit }}
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_JSON: ${{ inputs.json }}
+        INPUT_ARGS: ${{ inputs.args }}
+      run: |
+        set +e
+        script="$GITHUB_ACTION_PATH/scripts/shadow_scope.py"
+        cmd=(python "$script" --repo "$GITHUB_WORKSPACE" --fail-on "$INPUT_FAIL_ON")
+        if [ -n "$INPUT_BASE" ]; then cmd+=(--base "$INPUT_BASE"); fi
+        if [ -n "$INPUT_RANGE" ]; then cmd+=(--range "$INPUT_RANGE"); fi
+        if [ -n "$INPUT_COMMIT" ]; then cmd+=(--commit "$INPUT_COMMIT"); fi
+        if [ -n "$INPUT_PR" ]; then cmd+=(--pr "$INPUT_PR"); fi
+        if [ "$INPUT_SARIF" = "true" ]; then cmd+=(--sarif); fi
+        if [ "$INPUT_JSON" = "true" ]; then cmd+=(--json); fi
+        # shellcheck disable=SC2206
+        extra=($INPUT_ARGS)
+        if [ "${#extra[@]}" -gt 0 ]; then cmd+=("${extra[@]}"); fi
+        if [ "$INPUT_SARIF" = "true" ] && [ -n "$INPUT_SARIF_FILE" ]; then
+          "${cmd[@]}" > "$INPUT_SARIF_FILE"
+          status=$?
+        else
+          "${cmd[@]}"
+          status=$?
+        fi
+        echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+        exit $status
