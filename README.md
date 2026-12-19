@@ -3,10 +3,13 @@
 # 🕶️ Security Shadow
 
 **سایه‌ای روی تغییرات جدید؛ ریسک‌های امنیتی را قبل از انتشار پیدا کن.**
+**Find the security risks introduced by new changes — before release.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Claude Code Skill](https://img.shields.io/badge/Claude%20Code-Skill-8b5cf6)
 ![Git](https://img.shields.io/badge/works%20with-git%20%7C%20PR%20%7C%20CI-blue)
+
+[🇮🇷 فارسی](#-فارسی) · [🇬🇧 English](#-english)
 
 </div>
 
@@ -29,7 +32,7 @@
 - 🧪 **سیگنال‌های اکتشافی خودکار** — اسکریپت `shadow_scope.py` (فقط‌خواندنی) diff را جمع می‌کند، خطوط حذف‌شده حاوی کنترل‌های امنیتی را علامت می‌زند، secretها را ماسک می‌کند و ابزارهای اسکن نصب‌شده روی سیستم را پیشنهاد می‌دهد.
 - 🛡️ **حکم انتشار** — `BLOCK RELEASE` / `REVIEW REQUIRED` / `PASS WITH NOTES` / `PASS` بر اساس شدت، اطمینان و قابلیت بهره‌برداری.
 - 🩹 **راه‌حل، نه فقط هشدار** — برای هر یافته تأییدشده: علت ریشه‌ای، سناریوی حمله، شواهد (`file:line` + داده‌کاوی)، patch پیشنهادی، تست regression و مرحله راستی‌آزمایی.
-- 🌐 **گزارش به زبان شما** — گزارش را به زبان مکالمه (مثلاً فارسی) می‌نویسد و کد، مسیرها و CWEها را انگلیسی نگه می‌دارد.
+- 🌐 **گزارش به زبان شما (فارسی یا انگلیسی)** — زبان گزارش را از روی پیام شما انتخاب می‌کند: درخواست فارسی → گزارش فارسی، درخواست انگلیسی → گزارش انگلیسی، و در صورت درخواست هر دو نسخه. کد، مسیرها، دستورها و CWEها همیشه انگلیسی می‌مانند.
 - 🔒 **بدون افشای secret** — مقادیر حساس در خروجی و گزارش ماسک می‌شوند (`[REDACTED]`).
 
 ### نصب
@@ -133,44 +136,103 @@ MIT © [Mahdi Rahimi (rahimira2)](https://github.com/rahimira2)
 
 ### What is Security Shadow?
 
-**Security Shadow** is a change-scoped security review skill for Claude Code (and compatible coding agents). It finds the security risks that **new changes introduce** — before release.
+**Security Shadow** is a **Skill** for Claude Code (and compatible coding agents) that finds the **security risks introduced by new changes** before you merge or ship them.
 
-Most vulnerabilities enter through the latest change: a new route without an authorization check, a secret accidentally committed, a fresh dependency, a workflow edit, or a new smart-contract function. Generic SAST floods you with repo-wide noise; Security Shadow stays on the diff and its blast radius, then gives a clear release verdict.
+Most vulnerabilities enter through the latest change: a fresh route without an authorization check, a secret accidentally committed, a new dependency, a workflow edit, or a new smart-contract function. Generic SAST tools flood you with repo-wide noise; Security Shadow focuses only on the **diff and its consequences**, then issues a clear release verdict.
 
-### Highlights
+### What you get
 
-- **Change-scoped** — every finding ties to a changed line or a direct consequence; pre-existing issues are listed separately and do not affect the verdict.
-- **Blast-radius mapping** — changed files grouped by risk area, trust boundaries crossed, and controls removed or weakened.
-- **14 risk domains** — secrets, authN/authZ & IDOR, injection/XSS, SSRF, crypto, JWT/session/CORS/CSRF, business logic & race conditions, supply chain, CI/CD, containers/IaC/cloud, smart contracts (Solidity), frontend exposure, errors/logging, tests.
-- **Smart-contract coverage** — access control, reentrancy, arbitrary call/delegatecall, oracle manipulation, signature replay, proxy upgrade & storage layout, initializers, DoS, unchecked math.
-- **Read-only scope collector** — `scripts/shadow_scope.py` (Python 3.8+, stdlib only) parses the diff, flags removed security controls, masks secret-like values, and suggests relevant scanners already installed on the machine.
-- **Release verdict** — `BLOCK RELEASE`, `REVIEW REQUIRED`, `PASS WITH NOTES`, or `PASS`, driven by severity, confidence, and reachability.
-- **Evidence and fixes** — each confirmed finding includes location, diff hunk, data flow or abuse scenario, a minimal fix, a regression test, and a verification step.
-- **Coverage matrix** — absence of findings is only credible when it is visible what was checked and what was not.
+- 🎯 **Change-scoped review** — every finding ties to a changed line or a direct consequence of the change. Pre-existing issues are listed separately and never drive the verdict.
+- 🧭 **Blast-radius map** — changed files grouped by risk area (auth, payments, smart contracts, CI/CD, infrastructure, …), trust boundaries crossed, and controls removed or weakened.
+- 🔍 **14 risk domains** — secrets, access control/IDOR, injection (SQL/Command/XSS/…), SSRF, crypto, JWT/Session/CORS/CSRF, business logic & race conditions, supply chain, CI/CD, Docker/IaC/Cloud, smart contracts (Solidity), frontend exposure, logs & errors, tests.
+- ⛓️ **Deep smart-contract coverage** — access control, reentrancy, arbitrary call/delegatecall, oracle manipulation, signature replay, proxy upgrade & storage layout, initializers, DoS, unchecked math, and more.
+- 🧪 **Automated discovery signals** — the read-only `shadow_scope.py` collects the diff, flags removed security controls, masks secret-like values, and suggests scanners already installed on your machine.
+- 🛡️ **Release verdict** — `BLOCK RELEASE` / `REVIEW REQUIRED` / `PASS WITH NOTES` / `PASS`, driven by severity, confidence, and exploitability.
+- 🩹 **Fixes, not just warnings** — for every confirmed finding: root cause, attack scenario, evidence (`file:line` + data flow), minimal suggested patch, regression test, and verification step.
+- 🌐 **Reports in your language** — English or Persian (Farsi), or both on request. Code, paths, commands, CWEs, and IDs always stay in English.
+- 🔒 **No secret leakage** — sensitive values are masked in output and reports (`[REDACTED]`).
 
 ### Install
+
+**User-level (Claude Code):**
 
 ```bash
 git clone https://github.com/rahimira2/security-shadow.git ~/.claude/skills/security-shadow
 ```
 
-Or project-level: clone into `.claude/skills/security-shadow` inside your repository.
+Windows PowerShell:
+
+```powershell
+git clone https://github.com/rahimira2/security-shadow.git "$env:USERPROFILE\.claude\skills\security-shadow"
+```
+
+**Project-level** (for team use, inside your repository):
+
+```bash
+mkdir -p .claude/skills
+git clone https://github.com/rahimira2/security-shadow.git .claude/skills/security-shadow
+```
+
+> After installation, Claude Code discovers the skill automatically from the `description` in `SKILL.md`. Just say "Run Security Shadow on these changes" or use `/security-shadow`.
 
 ### Usage
 
+In Claude Code:
+
 ```text
-/security-shadow
-/security-shadow staged
-/security-shadow --range v1.2.0..HEAD
-/security-shadow --commit <sha>
-/security-shadow --pr 42
+/security-shadow                         # current branch + uncommitted changes vs main
+/security-shadow staged                  # only staged changes
+/security-shadow --range v1.2.0..HEAD    # release gate between two versions
+/security-shadow --commit <sha>          # review a single commit
+/security-shadow --pr 42                 # review Pull Request #42
 ```
 
-Standalone scope collection:
+Or in natural language (English or Persian):
+
+```text
+Run Security Shadow on these changes — I'm releasing tomorrow.
+Security Shadow را روی این تغییرات اجرا کن، می‌خوام فردا release کنم.
+```
+
+Run the scope collector directly (without Claude):
 
 ```bash
-python scripts/shadow_scope.py --json
+python scripts/shadow_scope.py                      # branch + working tree vs base
+python scripts/shadow_scope.py --staged
+python scripts/shadow_scope.py --range origin/main...HEAD
+python scripts/shadow_scope.py --json               # machine-readable output for CI
 ```
+
+| Flag | Description |
+|---|---|
+| `--base REF` | Compare the working tree against a specific base (default: auto-detect `origin/HEAD`, `origin/main`, `main`, …) |
+| `--range A..B` | Explicit `git diff` range |
+| `--commit REF` | Review a single commit against its first parent |
+| `--staged` | Only index changes |
+| `--working` | Only uncommitted changes + untracked files |
+| `--json` | Machine-readable JSON output |
+| `--max-signals N` | Cap on emitted heuristic signals (default: 150) |
+
+### Release verdicts
+
+| Verdict | Meaning |
+|---|---|
+| **BLOCK RELEASE** | At least one Critical finding, a High finding with Medium/High confidence, or a confirmed live secret in the diff. |
+| **REVIEW REQUIRED** | A Medium finding, a High/Low finding with Low confidence, or part of a high-risk area could not be fully verified. |
+| **PASS WITH NOTES** | Only Low/Info findings and/or pre-existing (out-of-scope) observations. |
+| **PASS** | No findings, all applicable categories reviewed, and gaps stated explicitly. |
+
+### Report deliverables
+
+Every report includes:
+
+- **Verdict banner** with a one-sentence reason
+- **Scope** (base → head, mode, files, +added/−removed, scanners run and gaps)
+- **Findings summary table** (ID, severity, confidence, category/CWE, location, title)
+- **Detailed findings** (root cause, attack scenario, evidence, fix, regression test, verification)
+- **Pre-existing observations** (out of scope, does not affect the verdict)
+- **Coverage matrix** (each risk class marked `clear` / `findings` / `not verified` / `n/a`)
+- **Next steps**
 
 ### How it works
 
@@ -182,20 +244,33 @@ python scripts/shadow_scope.py --json
 6. **Report** — structured report with verdict, evidence, fixes, pre-existing notes, and coverage matrix.
 7. **Close out** — apply minimal patches only when asked, then re-run checks and update the report.
 
+### Language support
+
+- **English** — default report language when the user writes in English.
+- **Persian (فارسی)** — report in Persian when the user writes in Persian (RTL-friendly structure).
+- **Both** — when the user asks for both, or for bilingual release notes, produce both versions or ask which one they prefer.
+- Code snippets, commands, file paths, CWE IDs, rule IDs, and verdict labels stay in English in every language.
+
 ### Repository layout
 
 ```text
-SKILL.md                      Skill instructions (frontmatter + workflow)
-scripts/shadow_scope.py       Read-only scope collector (stdlib only)
-references/risk-catalog.md    Full risk checklist with CWEs and stack patterns
-references/report-template.md Report skeleton and finding format
-examples/example-report.md    Filled sample report
+security-shadow/
+├── SKILL.md                      Skill instructions (frontmatter + workflow)
+├── README.md
+├── LICENSE
+├── scripts/
+│   └── shadow_scope.py           Read-only scope collector (stdlib only, Python 3.8+)
+├── references/
+│   ├── risk-catalog.md           Full risk checklist with CWEs and stack patterns
+│   └── report-template.md        Report skeleton and finding format
+└── examples/
+    └── example-report.md         Filled sample report
 ```
 
 ### Safety notes
 
 - `shadow_scope.py` only runs read-only `git` commands and reads untracked text files; it never executes project code or modifies the repository.
-- Secret-like values are masked, but the final report can still contain sensitive code details — do not commit it.
+- Secret-like values are masked, but the final report can still contain sensitive code details — do not commit it (it is already listed in `.gitignore`).
 - If a live secret is found, rotating/revoking it comes first; removing it from code or git history alone is not enough.
 
 ### License

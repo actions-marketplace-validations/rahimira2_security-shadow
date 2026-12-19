@@ -1,6 +1,6 @@
 ---
 name: security-shadow
-description: "Change-scoped security review before release: find security risks introduced by new changes (diff, branch, commit range, PR, staged or uncommitted work). Maps the blast radius, hunts secrets, auth/authz, injection, SSRF, crypto, dependency, CI/CD, cloud/IaC and smart-contract risks in the diff, verifies reachability, and issues a release verdict with concrete fixes. Triggers: 'Security Shadow', 'security check before release', 'review my changes for security', 'ریسک امنیتی تغییرات', 'بررسی امنیتی قبل از انتشار'."
+description: "Change-scoped security review before release: find security risks introduced by new changes (diff, branch, commit range, PR, staged or uncommitted work). Maps the blast radius, hunts secrets, auth/authz, injection, SSRF, crypto, dependency, CI/CD, cloud/IaC and smart-contract risks in the diff, verifies reachability, and issues a release verdict with concrete fixes. Reports in English or Persian, matching the user's language. Triggers: 'Security Shadow', 'security check before release', 'pre-release security review', 'review my changes for security risks', 'run security shadow', 'ریسک امنیتی تغییرات', 'بررسی امنیتی قبل از انتشار', 'Security Shadow را اجرا کن'."
 ---
 
 # Security Shadow
@@ -22,6 +22,17 @@ Find the security risks that **this change** introduces — before it ships. You
 5. **Do not weaponize.** Do not run exploits against live or third-party systems, do not send real attack traffic, do not exfiltrate data. Local reproduction (unit test, local request, Foundry test) only when safe and useful; otherwise describe the proof.
 6. **Fix first.** Every confirmed finding gets a concrete minimal fix, a regression test to add, and a verification step.
 7. **Do not edit code unless asked.** This skill reviews by default. If the user asks to apply fixes, make minimal patches and re-run the relevant checks.
+
+## Output language (English ↔ Persian)
+
+The skill is fully bilingual. Choose the report language from the user's message:
+
+- **User writes in English** → write the report in English with the English template headings.
+- **User writes in Persian (فارسی)** → write the report in Persian (RTL-friendly Markdown); use the Persian heading equivalents from `references/report-template.md` so structure stays consistent.
+- **User asks for both / bilingual** → produce both versions (English first, then Persian) or ask which they prefer if the report is long.
+- **Mixed message** → follow the dominant language; if unclear, ask one short question.
+
+In every language: keep code snippets, commands, file paths, line numbers, CWE IDs, rule IDs, and severity/verdict labels (`BLOCK RELEASE`, `CRITICAL`, `HIGH`, …) in English. Finding IDs (`SS-01`, …) are language-independent. Natural-language trigger phrases work in both languages, e.g. "Run Security Shadow on this diff" or "Security Shadow را روی این تغییرات اجرا کن".
 
 ## Workflow
 
@@ -135,7 +146,7 @@ Apply this gate to every candidate (manual or tool-reported):
 Use `references/report-template.md` for structure and `examples/example-report.md` as a filled reference.
 
 - **Default:** print the full report in the conversation. Write it to `security-shadow-report.md` in the repo root only if the user asks (or passes `--write`). Warn that the report may contain sensitive details, so it should not be committed.
-- **Language:** write in the user's language (e.g. Persian) while keeping code, commands, file paths, CWE IDs, and rule IDs in English. Keep it terse and factual — no filler.
+- **Language (English & Persian):** auto-detect from the user's message and write the whole report in that language — **English** for English requests, **Persian (فارسی)** for Persian requests — unless the user explicitly asks for another language (e.g. "report in English" / "گزارش را انگلیسی بنویس"). Keep code, commands, file paths, CWE IDs, and rule IDs in English. Translate section headings and finding titles; keep verdict labels in English (`BLOCK RELEASE`, `REVIEW REQUIRED`, `PASS WITH NOTES`, `PASS`) with a short translation in parentheses on first use if writing in Persian. Keep it terse and factual — no filler.
 - **Required sections:** verdict banner; scope; findings summary table; detailed findings; pre-existing observations; coverage matrix (each applicable risk class marked `clear`, `findings`, `not verified`, or `n/a`); scanners run and gaps; next steps.
 - **Each finding:** ID (`SS-01`…), title, severity + confidence, category + CWE, location (`file:line`), introduced-by hunk/lines, root cause, attack scenario (step by step, with preconditions and actor), evidence (code snippet and/or data flow), fix (minimal diff or exact change), regression test suggestion, verification step.
 - **Coverage matrix is mandatory.** Absence of findings is only credible if it is visible which classes were checked and which were not. Mark anything you could not inspect as `not verified` with the reason.
@@ -154,7 +165,7 @@ Use `references/report-template.md` for structure and `examples/example-report.m
 - `/security-shadow --range v1.2.0..HEAD` — release gate between two versions.
 - `/security-shadow --commit <sha>` — review a single commit.
 - `/security-shadow --pr 42` — review PR #42 (`gh pr diff 42`; note it is against its base, not the working tree).
-- Natural language also works: "Security Shadow را روی این تغییرات اجرا کن" / "before I release, check these changes for security risks".
+- Natural language works in English or Persian: "before I release, run Security Shadow on these changes and report in English"; "Security Shadow را روی این تغییرات اجرا کن و گزارش فارسی بده". Add `--lang en` or `--lang fa` only if the user wants the report in a language different from the conversation.
 
 ## Files in this skill
 

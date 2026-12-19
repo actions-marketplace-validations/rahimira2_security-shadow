@@ -150,3 +150,64 @@ Mark each applicable category: `clear`, `findings`, `not verified` (with the rea
 - `PASS WITH NOTES` — only Low/Info and/or pre-existing observations.
 - `PASS` — no findings, applicable categories clear, gaps stated.
 ```
+
+---
+
+## Language versions (English ↔ Persian)
+
+The report structure is identical in both languages. Pick the language from the user's message; if the user asks for both, output the complete English report followed by the complete Persian report.
+
+### Persian heading equivalents
+
+| English | فارسی |
+|---|---|
+| Security Shadow Report — <scope> | گزارش Security Shadow — <scope> |
+| Verdict | حکم |
+| 1. Summary | ۱. خلاصه |
+| 2. Findings | ۲. یافته‌ها |
+| 3. Pre-existing observations (out of scope) | ۳. مشاهدات قبلی (خارج از دامنه) |
+| 4. Coverage matrix | ۴. ماتریس پوشش |
+| 5. Scanners and gaps | ۵. اسکنرها و شکاف‌ها |
+| 6. Next steps | ۶. گام‌های بعدی |
+| Finding count | تعداد یافته‌ها |
+| Severity / confidence | شدت / اطمینان |
+| Category / CWE | دسته‌بندی / CWE |
+| Location | محل |
+| Introduced by | معرفی‌شده توسط |
+| Root cause | علت ریشه‌ای |
+| Attack scenario | سناریوی حمله |
+| Evidence | شواهد |
+| Fix | راه‌حل |
+| Regression test | تست regression |
+| Verification | راستی‌آزمایی |
+
+Coverage status values in Persian reports: `clear` → پاک · `findings` → یافته دارد · `not verified` → بررسی نشد · `n/a` → قابل اعمال نیست.
+
+### Labels that always stay in English
+
+Keep these tokens in English inside both languages:
+
+- Verdict: `BLOCK RELEASE`, `REVIEW REQUIRED`, `PASS WITH NOTES`, `PASS`
+- Severity: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`
+- Confidence: `HIGH`, `MEDIUM`, `LOW`
+- Detector/rule/ID tokens: `SS-01`, `SS007`, `RM001`, `CI001`, `SC001`, `CWE-639`, etc.
+- Code, commands, file paths, line numbers, and quoted log/diff snippets
+
+On first use in a Persian report, a short Persian gloss in parentheses is welcome, e.g. `BLOCK RELEASE (توقف انتشار)`, `HIGH (بالا)`, `Confidence: Medium (اطمینان: متوسط)`. After that, use the English label alone.
+
+### Example — Persian summary header
+
+```markdown
+# گزارش Security Shadow — acme/billing-api · PR #128
+
+**حکم: BLOCK RELEASE (توقف انتشار)**
+
+> یک endpoint جدید بررسی مالکیت/tenant ندارد (High) و یک کلید API زنده در فایل config کامیت شده است (High). هر دو باید قبل از merge رفع شوند.
+
+| | |
+|---|---|
+| دامنه بررسی | `origin/main...HEAD` (`range`، ۶ فایل، +۱۴۲ / −۹) |
+| تاریخ بررسی | 2026-12-19 · شاخه `feat/csv-export` · هد `9c41e7a` |
+| اسکنرها | `bandit` اجرا شد؛ نصب‌نشده: `gitleaks`، `semgrep` |
+```
+
