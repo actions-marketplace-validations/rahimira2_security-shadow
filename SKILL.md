@@ -22,6 +22,9 @@ Find the security risks that **this change** introduces — before it ships. You
 5. **Do not weaponize.** Do not run exploits against live or third-party systems, do not send real attack traffic, do not exfiltrate data. Local reproduction (unit test, local request, Foundry test) only when safe and useful; otherwise describe the proof.
 6. **Fix first.** Every confirmed finding gets a concrete minimal fix, a regression test to add, and a verification step.
 7. **Do not edit code unless asked.** This skill reviews by default. If the user asks to apply fixes, make minimal patches and re-run the relevant checks.
+8. **History is exposure.** A secret added in this change and removed in a later commit of the same change is still live in git history, still belongs to this review, and still requires rotation/revocation first. Treat a history-scan hit as a real secret candidate and verify it in context.
+9. **Suppressions are auditable, never silent.** `.security-shadow.json` only filters heuristic signals from `shadow_scope.py`; it never hides a confirmed finding, never changes the verdict rubric, and every active rule needs a `reason`. Prefer adding an entry only when the user asks; if one exists, honor it and mention the suppressed count. Never edit the ignore config to make a finding disappear.
+10. **Scope new config carefully.** `.security-shadow.json` applies to `shadow_scope.py` hint output only. Read it (and its expired/invalid entries, which the script reports) before trusting a clean signal list.
 
 ## Output language (English ↔ Persian)
 
@@ -56,7 +59,13 @@ python <skill_dir>/scripts/shadow_scope.py --range v1.2.0..HEAD     # release ra
 python <skill_dir>/scripts/shadow_scope.py --range origin/main...HEAD
 python <skill_dir>/scripts/shadow_scope.py --commit <sha>           # single commit
 python <skill_dir>/scripts/shadow_scope.py --json                   # machine-readable
+python <skill_dir>/scripts/shadow_scope.py --no-history             # skip commit-history secret scan
+python <skill_dir>/scripts/shadow_scope.py --max-history-commits 200
+python <skill_dir>/scripts/shadow_scope.py --config path/to/.security-shadow.json
+python <skill_dir>/scripts/shadow_scope.py --no-config              # ignore suppression config
 ```
+
+The collector runs a **commit-history secret scan** automatically in `branch`, `range`, and `commit` modes (newest-first, merges excluded, capped by `--max-history-commits`, default 100). It scans added lines and commit messages of every commit in scope so that a secret committed and later removed inside the same change is still surfaced — the net diff alone would miss it. It also reads an optional **`.security-shadow.json`** ignore config (repo root, or `--config PATH`) and lists every suppressed signal with its reason, expiry, and owner in the output and in `ignored_signals` of the JSON. Expired rules stop applying automatically and are reported; malformed or incomplete entries are skipped with a warning. Both features are heuristic: verify history hits before reporting, and never treat a suppressed hint as cleared without checking the code.
 
 If the script cannot run (no Python, not a git repo), fall back to git directly:
 
@@ -80,9 +89,9 @@ From the scope table and diff, establish:
 
 ### 3. Hunt by risk class
 
-Read `references/risk-catalog.md` for the full checklist and per-stack patterns. Prioritize in this order, adapting to the stack:
+Read `references/risk-catalog.md` for the full checklist and per-stack patterns. Start with the scope output: check the **History secret scan** section for secrets committed and removed or rewritten within the same change, and check any **Suppressed signals** before accepting them as intentional. Prioritize in this order, adapting to the stack:
 
-1. Secrets and credentials added or logged
+1. Secrets and credentials added or logged — including secrets only present in commit history or commit messages of this change, and deployer private keys / mnemonics in scripts or configs
 2. Access control: missing/removed authorization checks, IDOR/BOLA, privilege escalation, tenant isolation
 3. Injection and input handling: SQL/NoSQL/command/template/XSS/path traversal/unsafe deserialization
 4. SSRF, open redirect, file upload, and outbound request handling
@@ -147,7 +156,8 @@ Use `references/report-template.md` for structure and `examples/example-report.m
 
 - **Default:** print the full report in the conversation. Write it to `security-shadow-report.md` in the repo root only if the user asks (or passes `--write`). Warn that the report may contain sensitive details, so it should not be committed.
 - **Language (English & Persian):** auto-detect from the user's message and write the whole report in that language — **English** for English requests, **Persian (فارسی)** for Persian requests — unless the user explicitly asks for another language (e.g. "report in English" / "گزارش را انگلیسی بنویس"). Keep code, commands, file paths, CWE IDs, and rule IDs in English. Translate section headings and finding titles; keep verdict labels in English (`BLOCK RELEASE`, `REVIEW REQUIRED`, `PASS WITH NOTES`, `PASS`) with a short translation in parentheses on first use if writing in Persian. Keep it terse and factual — no filler.
-- **Required sections:** verdict banner; scope; findings summary table; detailed findings; pre-existing observations; coverage matrix (each applicable risk class marked `clear`, `findings`, `not verified`, or `n/a`); scanners run and gaps; next steps.
+- **Required sections:** verdict banner; scope (include commits scanned by the history secret scan and the number of suppressed signals, if any); findings summary table; detailed findings; pre-existing observations; coverage matrix (each applicable risk class marked `clear`, `findings`, `not verified`, or `n/a`); scanners run and gaps; next steps.
+- **History and suppressions in the report:** if the history scan found candidates, either promote a verified one to a finding (with the commit and line) or state briefly why it is a false positive. If an ignore rule suppressed a signal, state how many were suppressed and confirm the corresponding code was still reviewed manually; do not omit suppressions silently.
 - **Each finding:** ID (`SS-01`…), title, severity + confidence, category + CWE, location (`file:line`), introduced-by hunk/lines, root cause, attack scenario (step by step, with preconditions and actor), evidence (code snippet and/or data flow), fix (minimal diff or exact change), regression test suggestion, verification step.
 - **Coverage matrix is mandatory.** Absence of findings is only credible if it is visible which classes were checked and which were not. Mark anything you could not inspect as `not verified` with the reason.
 - **Ordering:** findings sorted by severity (Critical → Info), then confidence.
@@ -169,7 +179,8 @@ Use `references/report-template.md` for structure and `examples/example-report.m
 
 ## Files in this skill
 
-- `scripts/shadow_scope.py` — read-only scope collector: change inventory, risk-area mapping, heuristic signals, scanner detection. Only runs git and reads files; masks secret-like values; never modifies the repo or executes project code.
+- `scripts/shadow_scope.py` — read-only scope collector: change inventory, risk-area mapping, heuristic signals, commit-history secret scan, optional `.security-shadow.json` suppressions with audit trail, scanner detection. Only runs git and reads files; masks secret-like values; never modifies the repo or executes project code.
 - `references/risk-catalog.md` — full risk checklist with CWE IDs and per-stack patterns (web, Python, JS/TS, CI/CD, cloud/IaC, smart contracts).
 - `references/report-template.md` — report skeleton and finding format.
 - `examples/example-report.md` — sample completed report.
+- `examples/security-shadow.example.json` — sample `.security-shadow.json` ignore config (copy to the repo root to use).

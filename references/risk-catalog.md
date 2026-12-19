@@ -31,9 +31,12 @@ The most reliable signal is not a scary keyword — it is a control that used to
 - Credentials in URLs (`https://user:pass@host`, `?token=`, signed URLs without expiry), config defaults, mobile/client bundles, `NEXT_PUBLIC_*`, `VITE_*`, `REACT_APP_*`, source maps.
 - Secrets written to logs, analytics, exception trackers, or API responses (including headers/trailers).
 - Secret handling in memory/process args (`--password`, env vars leaked to child processes), secrets stored in git history after deletion.
+- **Secrets committed and removed inside the same change:** the net diff is clean, but the value is in the commits of this change. Check the scope collector's "History secret scan" section and commit messages. A secret added then removed in the same PR is still introduced by this change — mark it High/Critical, mask it, and require rotation/revocation; deleting the commit or squashing is not enough.
 - For blockchain: deployer private keys or mnemonics in scripts, `.env`, hardhat/foundry config, CI, or committed broadcast/keystore files.
 
-**If a real secret is in the diff:** mark it Critical/High, mask the value, tell the user to revoke/rotate first (history rewrite alone is not enough), and suggest loading it from a secret manager/env var.
+**If a real secret is in the diff (or in the history of commits in scope):** mark it Critical/High, mask the value, tell the user to revoke/rotate first (history rewrite alone is not enough), and suggest loading it from a secret manager/env var.
+
+**Heuristic signals vs findings:** `shadow_scope.py` flags candidates (including `SS009` for private-key/mnemonic literals in deploy scripts and contracts). Verify each in context; a fixture key used only on an ephemeral local chain may be a false positive, but an ignore rule that hides it must carry a reason and an expiry (`expires`) in `.security-shadow.json`.
 
 **CWEs:** CWE-798 (hardcoded credentials), CWE-522, CWE-532 (secrets in logs), CWE-312 (cleartext storage), CWE-319 (cleartext transmission), CWE-200.
 

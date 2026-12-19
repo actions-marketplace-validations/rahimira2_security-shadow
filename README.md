@@ -30,6 +30,8 @@
 - 🔍 **شکار در ۱۴ حوزه امنیتی** — secrets، کنترل دسترسی/IDOR، تزریق (SQL/Command/XSS/…)، SSRF، رمزنگاری، JWT/Session/CORS/CSRF، منطق کسب‌وکار و Race Condition، زنجیره تأمین، CI/CD، Docker/IaC/Cloud، قراردادهای هوشمند (Solidity)، فرانت‌اند، لاگ و خطا، تست‌ها.
 - ⛓️ **پوشش ویژه قراردادهای هوشمند** — کنترل دسترسی، reentrancy، delegatecall، oracle manipulation، امضای تکراری، ارتقای proxy و storage layout، initializer، DoS و …
 - 🧪 **سیگنال‌های اکتشافی خودکار** — اسکریپت `shadow_scope.py` (فقط‌خواندنی) diff را جمع می‌کند، خطوط حذف‌شده حاوی کنترل‌های امنیتی را علامت می‌زند، secretها را ماسک می‌کند و ابزارهای اسکن نصب‌شده روی سیستم را پیشنهاد می‌دهد.
+- 🕰️ **اسکن تاریخچه commitها برای secret** — secretهایی که در همین تغییر commit شده و بعداً حذف یا بازنویسی شده‌اند (که در diff نهایی دیده نمی‌شوند) و توکن‌های لو‌رفته در پیام commitها را پیدا می‌کند تا قبل از انتشار rotate شوند.
+- 🙈 **پیکربندی ignore قابل حسابرسی (`.security-shadow.json`)** — هر سیگنال اکتشافی را می‌توان با `reason`، تاریخ انقضا (`expires`) و مالک (`by`) به‌صورت موقت خاموش کرد. قواعد منقضی‌شده خودکار غیرفعال می‌شوند و همه موارد خاموش‌شده در گزارش با دلیل نمایش داده می‌شوند. این قواعد فقط سیگنال‌های اکتشافی را فیلتر می‌کنند، نه یافته‌های تأییدشده یا حکم انتشار.
 - 🛡️ **حکم انتشار** — `BLOCK RELEASE` / `REVIEW REQUIRED` / `PASS WITH NOTES` / `PASS` بر اساس شدت، اطمینان و قابلیت بهره‌برداری.
 - 🩹 **راه‌حل، نه فقط هشدار** — برای هر یافته تأییدشده: علت ریشه‌ای، سناریوی حمله، شواهد (`file:line` + داده‌کاوی)، patch پیشنهادی، تست regression و مرحله راستی‌آزمایی.
 - 🌐 **گزارش به زبان شما (فارسی یا انگلیسی)** — زبان گزارش را از روی پیام شما انتخاب می‌کند: درخواست فارسی → گزارش فارسی، درخواست انگلیسی → گزارش انگلیسی، و در صورت درخواست هر دو نسخه. کد، مسیرها، دستورها و CWEها همیشه انگلیسی می‌مانند.
@@ -83,6 +85,8 @@ python scripts/shadow_scope.py                      # branch + working tree نس
 python scripts/shadow_scope.py --staged
 python scripts/shadow_scope.py --range origin/main...HEAD
 python scripts/shadow_scope.py --json               # خروجی JSON برای CI
+python scripts/shadow_scope.py --no-history         # رد شدن از اسکن secret در تاریخچه commitها
+python scripts/shadow_scope.py --config path/to/.security-shadow.json
 ```
 
 | گزینه | توضیح |
@@ -94,6 +98,33 @@ python scripts/shadow_scope.py --json               # خروجی JSON برای C
 | `--working` | فقط تغییرات uncommitted + فایل‌های untracked |
 | `--json` | خروجی ماشین‌خوان |
 | `--max-signals N` | سقف تعداد سیگنال‌های خروجی (پیش‌فرض ۱۵۰) |
+| `--no-history` | غیرفعال‌کردن اسکن secret در تاریخچه commitهای همین تغییر |
+| `--max-history-commits N` | حداکثر تعداد commit برای اسکن تاریخچه، از جدید به قدیم (پیش‌فرض ۱۰۰) |
+| `--config PATH` | مسیر فایل ignore (پیش‌فرض: `.security-shadow.json` در ریشه ریپو در صورت وجود) |
+| `--no-config` | نادیده‌گرفتن فایل `.security-shadow.json` |
+
+### اسکن تاریخچه و پیکربندی ignore
+
+- **اسکن تاریخچه commitها** در حالت‌های `branch`، `range` و `commit` به‌صورت خودکار اجرا می‌شود: خطوط اضافه‌شده و پیام commitهای همان تغییر را برای الگوهای secret بررسی می‌کند. اگر یک secret در commit اول اضافه و در commit بعدی حذف شده باشد، در diff نهایی دیده نمی‌شود اما در تاریخچه git همچنان زنده است و گزارش می‌شود. خروجی با کلید `history` در JSON و بخش «History secret scan» در خروجی Markdown می‌آید.
+- **فایل `.security-shadow.json`** در ریشه ریپو (یا مسیر `--config`) به شما اجازه می‌دهد سیگنال‌های اکتشافی مشخصی را با دلیل موقتاً خاموش کنید. نمونه در [`examples/security-shadow.example.json`](examples/security-shadow.example.json) موجود است:
+
+```json
+{
+  "version": 1,
+  "ignore": [
+    {
+      "rule": "SS009",
+      "path": "test/fixtures/deployer.ts",
+      "reason": "Public Hardhat test key used only on a local ephemeral chain",
+      "expires": "2027-06-30",
+      "by": "security-team"
+    }
+  ]
+}
+```
+
+- `rule` از glob پشتیبانی می‌کند (`SS007` یا `SS0*`)، `path` نسبت به ریشه ریپو با glob یا `**`، و `reason` الزامی است. `expires` اختیاری است (فرمت `YYYY-MM-DD`); بعد از آن تاریخ، قاعده خودکار منقضی می‌شود و دیگر اعمال نمی‌شود. ورودی‌های ناقص یا نامعتبر با هشدار رد می‌شوند و اسکریپت متوقف نمی‌شود.
+- **محدودیت مهم:** این فایل فقط سیگنال‌های اکتشافی (regex hints) را فیلتر می‌کند — نه یافته‌های تأییدشده، نه داوری مدل، و نه حکم انتشار. همه موارد خاموش‌شده با دلیل، تاریخ انقضا و مالک در بخش «Suppressed signals» گزارش می‌شوند تا قابل حسابرسی باشند.
 
 ### حکم‌های انتشار
 
@@ -117,14 +148,16 @@ security-shadow/
 │   ├── risk-catalog.md           # چک‌لیست کامل ریسک‌ها + CWE + الگوهای هر استک
 │   └── report-template.md        # قالب گزارش و ساختار یافته‌ها
 └── examples/
-    └── example-report.md         # نمونه گزارش کامل‌شده
+    ├── example-report.md         # نمونه گزارش کامل‌شده
+    └── security-shadow.example.json  # نمونه فایل ignore برای .security-shadow.json
 ```
 
 ### امنیت خود ابزار
 
 - `shadow_scope.py` فقط دستورات خواندنی `git` را اجرا می‌کند و فایل‌های متنی untracked را می‌خواند؛ **هیچ کدی از پروژه شما اجرا نمی‌کند** و ریپو را تغییر نمی‌دهد.
+- اسکن تاریخچه فقط `git log`/`git rev-list` را روی commitهای داخل scope اجرا می‌کند (بدون checkout، بدون اجرای hook). مقادیر secret در خروجی ماسک می‌شوند، اما نام فایل، شماره خط، commit و snippets اطراف ممکن است حساس باشند؛ گزارش را commit نکنید.
 - خطوطی که شبیه secret هستند پیش از نمایش ماسک می‌شوند، اما گزارش نهایی ممکن است جزئیات حساس کد را داشته باشد؛ **گزارش را commit نکنید** (در `.gitignore` قرار دهید یا خارج از ریپو ذخیره کنید).
-- اگر واقعاً secretی در diff باشد، اولویت اول **revoke/rotate** است، نه فقط حذف از کد یا تاریخچه git.
+- اگر واقعاً secretی در diff یا تاریخچه commitهای همین تغییر باشد، اولویت اول **revoke/rotate** است، نه فقط حذف از کد یا تاریخچه git.
 
 ### مجوز
 
@@ -147,6 +180,8 @@ Most vulnerabilities enter through the latest change: a fresh route without an a
 - 🔍 **14 risk domains** — secrets, access control/IDOR, injection (SQL/Command/XSS/…), SSRF, crypto, JWT/Session/CORS/CSRF, business logic & race conditions, supply chain, CI/CD, Docker/IaC/Cloud, smart contracts (Solidity), frontend exposure, logs & errors, tests.
 - ⛓️ **Deep smart-contract coverage** — access control, reentrancy, arbitrary call/delegatecall, oracle manipulation, signature replay, proxy upgrade & storage layout, initializers, DoS, unchecked math, and more.
 - 🧪 **Automated discovery signals** — the read-only `shadow_scope.py` collects the diff, flags removed security controls, masks secret-like values, and suggests scanners already installed on your machine.
+- 🕰️ **Commit-history secret scan** — catches secrets added in this change and then removed/rewritten in a later commit (invisible in the net diff) plus tokens leaked in commit messages, so they get rotated before release.
+- 🙈 **Auditable ignore config (`.security-shadow.json`)** — temporarily suppress a specific heuristic signal with a required `reason`, optional expiry (`expires`), and owner (`by`). Expired rules stop applying automatically, invalid entries are skipped with a warning, and every suppressed signal is listed in the report with its reason. Suppressions filter heuristic signals only — never confirmed findings or the verdict.
 - 🛡️ **Release verdict** — `BLOCK RELEASE` / `REVIEW REQUIRED` / `PASS WITH NOTES` / `PASS`, driven by severity, confidence, and exploitability.
 - 🩹 **Fixes, not just warnings** — for every confirmed finding: root cause, attack scenario, evidence (`file:line` + data flow), minimal suggested patch, regression test, and verification step.
 - 🌐 **Reports in your language** — English or Persian (Farsi), or both on request. Code, paths, commands, CWEs, and IDs always stay in English.
@@ -201,6 +236,8 @@ python scripts/shadow_scope.py                      # branch + working tree vs b
 python scripts/shadow_scope.py --staged
 python scripts/shadow_scope.py --range origin/main...HEAD
 python scripts/shadow_scope.py --json               # machine-readable output for CI
+python scripts/shadow_scope.py --no-history         # skip the commit-history secret scan
+python scripts/shadow_scope.py --config path/to/.security-shadow.json
 ```
 
 | Flag | Description |
@@ -212,6 +249,33 @@ python scripts/shadow_scope.py --json               # machine-readable output fo
 | `--working` | Only uncommitted changes + untracked files |
 | `--json` | Machine-readable JSON output |
 | `--max-signals N` | Cap on emitted heuristic signals (default: 150) |
+| `--no-history` | Skip the commit-history secret scan |
+| `--max-history-commits N` | Max commits scanned in history, newest first (default: 100) |
+| `--config PATH` | Use a specific ignore config (default: `<repo>/.security-shadow.json` if present) |
+| `--no-config` | Ignore any `.security-shadow.json` config file |
+
+### History scanning and ignore config
+
+- **Commit-history secret scan** runs automatically in `branch`, `range`, and `commit` modes. It checks added lines and commit messages of every commit in scope. A secret added in commit A and removed in commit B looks clean in the net diff, but is still live in git history — this scan surfaces it. Results appear in the `history` JSON key and the "History secret scan" section of the Markdown output.
+- **`.security-shadow.json`** at the repo root (or passed via `--config`) lets you suppress specific heuristic signals with a justification. Example (also in [`examples/security-shadow.example.json`](examples/security-shadow.example.json)):
+
+```json
+{
+  "version": 1,
+  "ignore": [
+    {
+      "rule": "SS009",
+      "path": "test/fixtures/deployer.ts",
+      "reason": "Public Hardhat test key used only on a local ephemeral chain",
+      "expires": "2027-06-30",
+      "by": "security-team"
+    }
+  ]
+}
+```
+
+- `rule` supports globs (`SS007`, `SS0*`), `path` is repo-relative with glob/`**` support, and `reason` is required. `expires` is optional (`YYYY-MM-DD`); after that date the rule stops applying automatically. Incomplete or malformed entries are skipped with a warning and never crash the run.
+- **Important limit:** this config filters regex hints from `shadow_scope.py` only — not confirmed findings, not the model's judgment, and not the verdict. Every suppressed signal is still listed (reason, expiry, owner, location) in the "Suppressed signals" section for auditability.
 
 ### Release verdicts
 
@@ -264,14 +328,16 @@ security-shadow/
 │   ├── risk-catalog.md           Full risk checklist with CWEs and stack patterns
 │   └── report-template.md        Report skeleton and finding format
 └── examples/
-    └── example-report.md         Filled sample report
+    ├── example-report.md         Filled sample report
+    └── security-shadow.example.json  Sample ignore config for .security-shadow.json
 ```
 
 ### Safety notes
 
 - `shadow_scope.py` only runs read-only `git` commands and reads untracked text files; it never executes project code or modifies the repository.
+- The history scan only runs read-only `git log`/`git rev-list` over commits in scope (no checkout, no hooks). Secret-like values are masked, but file names, line numbers, commit SHAs, and surrounding snippets can still be sensitive — do not commit the output.
 - Secret-like values are masked, but the final report can still contain sensitive code details — do not commit it (it is already listed in `.gitignore`).
-- If a live secret is found, rotating/revoking it comes first; removing it from code or git history alone is not enough.
+- If a live secret is found in the diff or in the history of commits in scope, rotating/revoking it comes first; removing it from code or git history alone is not enough. Once rotated, note that a secret added and removed within the same change is still a security event (the old value may have been pushed or logged).
 
 ### License
 

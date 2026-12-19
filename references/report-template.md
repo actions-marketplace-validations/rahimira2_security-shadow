@@ -16,6 +16,8 @@ Copy this structure. Write prose in the user's language; keep code, paths, comma
 | Scope | `<base>` → `<head>` (`<mode>`, N files, +A / -R) |
 | Reviewed | `<YYYY-MM-DD>` · commit `<sha>` / branch `<name>` |
 | Language / stack | e.g. Python, Solidity, GitHub Actions |
+| History scan | e.g. 4 of 4 commits scanned (newest first) · 1 history candidate verified/cleared |
+| Suppressions | e.g. `.security-shadow.json`: 1 active rule, 0 expired, 1 suppressed signal (manually reviewed) |
 | Scanners run | e.g. `semgrep`, `gitleaks`; gaps: `<tools not installed>` |
 
 ## 1. Summary
@@ -180,6 +182,13 @@ The report structure is identical in both languages. Pick the language from the 
 | Fix | راه‌حل |
 | Regression test | تست regression |
 | Verification | راستی‌آزمایی |
+| Scope | دامنه بررسی |
+| Reviewed | تاریخ بررسی |
+| Language / stack | زبان / استک |
+| History scan | اسکن تاریخچه commitها |
+| Suppressions | موارد خاموش‌شده |
+| Scanners run | اسکنرهای اجراشده |
+| History candidate | کاندید تاریخچه |
 
 Coverage status values in Persian reports: `clear` → پاک · `findings` → یافته دارد · `not verified` → بررسی نشد · `n/a` → قابل اعمال نیست.
 

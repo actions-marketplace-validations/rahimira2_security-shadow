@@ -27,13 +27,20 @@ import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MAX_UNTRACKED_BYTES = 2_000_000
 MAX_SCAN_LINE_CHARS = 4_000
 MAX_SNIPPET_CHARS = 180
 DEFAULT_MAX_SIGNALS = 150
+DEFAULT_MAX_HISTORY_COMMITS = 100
+MAX_IGNORED_SIGNALS = 200
+CONFIG_FILENAME = ".security-shadow.json"
+HISTORY_MARKER = "__SS_COMMIT__"
+HISTORY_SECRET_RULE_IDS = {"SS001", "SS002", "SS003", "SS004", "SS005", "SS006", "SS007", "SS008", "SS009"}
+HISTORY_MESSAGE_RULE_IDS = {"SS001", "SS002", "SS003", "SS004", "SS005", "SS006", "SS008"}
 
 STATUS_LABELS = {
     "A": "added",
@@ -372,6 +379,9 @@ rule("SS007", "secrets", "review", "Hardcoded secret or credential assignment",
      mask_group=2, accept=not_placeholder)
 rule("SS008", "secrets", "review", "Credentials embedded in a URL",
      r"\b[a-z][a-z0-9+.-]*://[^/\s:@\"']+:[^/\s@\"']+@", mask_group=0)
+rule("SS009", "secrets", "high", "Private key or mnemonic literal in deploy/contract code",
+     r"""(?i)\b(?:private[_-]?key|deployer[_-]?key|mnemonic|seed[_-]?phrase)\b\s*[:=]\s*['"](?:0x)?[0-9a-f]{40,}(?:\s+[a-z]{3,10}){0,23}['"]""",
+     mask_group=0, exts=PY_EXTS | JS_EXTS | SOL_EXTS)
 
 # --- injection, crypto, web -------------------------------------------------
 rule("PI001", "injection", "review", "eval()/exec() call - check whether input can be influenced",
@@ -692,6 +702,289 @@ def build_scanners(files, categories):
     return {"detected": detected, "suggestions": suggestions, "not_available": unavailable}
 
 
+# --------------------------------------------------------------------------
+# ignore config (.security-shadow.json)
+# --------------------------------------------------------------------------
+
+def _meta_date():
+    return datetime.now(timezone.utc).date()
+
+
+def load_ignore_config(repo, args, warnings):
+    """Load .security-shadow.json if present. Never raises for a bad auto-discovered file."""
+    meta = {
+        "found": False,
+        "path": None,
+        "active": 0,
+        "expired": [],
+        "invalid": [],
+        "disabled_by_flag": bool(getattr(args, "no_config", False)),
+    }
+    if getattr(args, "no_config", False):
+        return [], meta
+
+    explicit = getattr(args, "config", None)
+    if explicit:
+        cfg_path = Path(explicit)
+        if not cfg_path.is_absolute():
+            cfg_path = (Path.cwd() / cfg_path).resolve()
+        if not cfg_path.exists():
+            raise SystemExit(f"error: config file not found: {explicit}")
+    else:
+        cfg_path = repo / CONFIG_FILENAME
+        if not cfg_path.exists():
+            return [], meta
+
+    meta["found"] = True
+    try:
+        meta["path"] = str(cfg_path.relative_to(repo)).replace("\\", "/")
+    except ValueError:
+        meta["path"] = str(cfg_path)
+
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:  # noqa: BLE001 - malformed config must not crash the review
+        warnings.append(f"Ignore config could not be parsed ({meta['path']}): {exc}. Continuing without suppressions.")
+        return [], meta
+
+    if not isinstance(raw, dict):
+        warnings.append(f"Ignore config ({meta['path']}) must be a JSON object. Continuing without suppressions.")
+        return [], meta
+    if raw.get("version") not in (None, 1):
+        warnings.append(f"Ignore config ({meta['path']}) has unsupported version {raw.get('version')!r}; expected 1.")
+    raw_ignore = raw.get("ignore", [])
+    if not isinstance(raw_ignore, list):
+        warnings.append(f"Ignore config ({meta['path']}): 'ignore' must be a list. Continuing without suppressions.")
+        return [], meta
+
+    today = _meta_date()
+    active = []
+    for idx, entry in enumerate(raw_ignore):
+        ctx = f"ignore[{idx}]"
+        if not isinstance(entry, dict):
+            meta["invalid"].append({"entry": ctx, "problem": "must be an object"})
+            continue
+        rule_pat = entry.get("rule")
+        path_pat = entry.get("path")
+        reason = entry.get("reason")
+        missing = []
+        if not isinstance(rule_pat, str) or not rule_pat.strip():
+            missing.append("rule")
+        if not isinstance(path_pat, str) or not path_pat.strip():
+            missing.append("path")
+        if not isinstance(reason, str) or not reason.strip():
+            missing.append("reason")
+        if missing:
+            meta["invalid"].append({"entry": ctx, "problem": "missing required field(s): " + ", ".join(missing)})
+            continue
+        norm_path = path_pat.strip().replace("\\", "/")
+        while norm_path.startswith("./"):
+            norm_path = norm_path[2:]
+        norm = {
+            "rule": rule_pat.strip(),
+            "path": norm_path,
+            "reason": reason.strip(),
+            "expires": None,
+            "by": str(entry.get("by")).strip() if entry.get("by") else None,
+        }
+        expires = entry.get("expires")
+        if expires is not None:
+            if not isinstance(expires, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", expires.strip()):
+                meta["invalid"].append({"entry": ctx, "problem": "'expires' must be a YYYY-MM-DD date"})
+                continue
+            try:
+                exp_date = datetime.strptime(expires.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                meta["invalid"].append({"entry": ctx, "problem": "'expires' is not a valid date"})
+                continue
+            norm["expires"] = expires.strip()
+            if exp_date < today:
+                meta["expired"].append({"rule": norm["rule"], "path": norm["path"], "expires": norm["expires"],
+                                        "reason": norm["reason"]})
+                continue
+        active.append(norm)
+
+    meta["active"] = len(active)
+    for inv in meta["invalid"]:
+        warnings.append(f"Ignore config ({meta['path']}): skipped {inv['entry']} - {inv['problem']}.")
+    for exp in meta["expired"]:
+        warnings.append(
+            f"Ignore rule for {exp['rule']} on {exp['path']} expired on {exp['expires']} and is no longer applied."
+        )
+    return active, meta
+
+
+def match_ignore(signal, active_rules):
+    rule = signal.get("rule", "")
+    path = signal.get("path", "").replace("\\", "/")
+    for entry in active_rules:
+        if fnmatchcase(rule.upper(), entry["rule"].upper()) and fnmatchcase(path, entry["path"]):
+            return entry
+    return None
+
+
+def split_ignored(signals, active_rules):
+    """Return (kept, ignored) preserving order. Ignored entries carry their reason."""
+    kept, ignored = [], []
+    for sig in signals:
+        entry = match_ignore(sig, active_rules)
+        if entry is None:
+            kept.append(sig)
+        else:
+            item = dict(sig)
+            item["ignored"] = {
+                "rule": entry["rule"],
+                "path": entry["path"],
+                "reason": entry["reason"],
+                "expires": entry["expires"],
+                "by": entry["by"],
+            }
+            ignored.append(item)
+    return kept, ignored
+
+
+# --------------------------------------------------------------------------
+# history secret scan (secrets added in commits of this change)
+# --------------------------------------------------------------------------
+
+def history_selector_for_range(range_spec):
+    """Commits introduced by the right side of a diff range.
+
+    Diff treats A...B as merge-base(A,B)..B, while git log treats A...B as the
+    symmetric difference. Use A..B for history so commits only on the base side
+    are not scanned. A single ref (diff against it) maps to `<ref>..HEAD`.
+    """
+    if "..." in range_spec:
+        return range_spec.replace("...", "..", 1)
+    if ".." in range_spec:
+        return range_spec
+    return f"{range_spec}..HEAD"
+
+
+def scan_history_secrets(repo, history_kind, selector, max_commits, current_keys, warnings):
+    """Scan added lines and commit messages of commits in scope for secret-like values.
+
+    Catches secrets that were committed and later removed/rotated inside the same
+    change: they are absent from the net diff but still live in git history.
+    """
+    meta = {
+        "enabled": True,
+        "kind": history_kind,
+        "commits_total": 0,
+        "commits_scanned": 0,
+        "truncated": False,
+        "signals": [],
+    }
+    secret_rules = [r for r in SIGNAL_RULES if r["id"] in HISTORY_SECRET_RULE_IDS and r["where"] == "added"]
+    msg_rules = [r for r in SIGNAL_RULES if r["id"] in HISTORY_MESSAGE_RULE_IDS and r["where"] == "added"]
+    limit = max(1, int(max_commits))
+
+    if history_kind == "range":
+        count_args = ["rev-list", "--count", "--no-merges", selector]
+        log_args = ["log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+                    "-n", str(limit), selector, "--"]
+    else:  # single commit
+        count_args = ["rev-list", "--count", "--no-merges", "-n", "1", selector]
+        log_args = ["log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+                    "-n", "1", selector, "--"]
+
+    rc, out, err = run_git(repo, count_args)
+    if rc != 0:
+        meta["error"] = err.strip()
+        return meta
+    try:
+        total = int(out.strip() or "0")
+    except ValueError:
+        total = 0
+    meta["commits_total"] = total
+    if total == 0:
+        return meta
+    meta["truncated"] = total > limit and history_kind == "range"
+    meta["commits_scanned"] = min(total, limit)
+    if meta["truncated"]:
+        warnings.append(
+            f"History secret scan covered the {limit} most recent of {total} commits in scope; "
+            "older commits were not scanned (raise --max-history-commits to widen)."
+        )
+
+    fmt = "--format=" + HISTORY_MARKER + "%H%x1f%s%x1f%b%x1e"
+    rc, text, err = run_git(repo, [*log_args[:-2], fmt, *log_args[-2:]])
+    if rc != 0:
+        meta["error"] = err.strip()
+        return meta
+
+    marker_re = re.compile(re.escape(HISTORY_MARKER) + r"([0-9a-f]{40})\x1f([^\x1f\n]*)\x1f(.*?)\x1e", re.S)
+    matches = list(marker_re.finditer(text))
+    signals = []
+    seen = set()  # (rule, path, snippet) across history and the net diff
+
+    def consider(rule_obj, path, line, raw_line):
+        text_line = raw_line[:MAX_SCAN_LINE_CHARS]
+        m = rule_obj["pattern"].search(text_line)
+        if not m:
+            return None
+        if rule_obj["accept"] is not None and not rule_obj["accept"](m):
+            return None
+        snippet = mask_snippet(text_line, m, rule_obj["mask_group"]).strip()
+        if len(snippet) > MAX_SNIPPET_CHARS:
+            snippet = snippet[: MAX_SNIPPET_CHARS - 1] + "..."
+        key = (rule_obj["id"], path, snippet)
+        if key in seen or key in current_keys:
+            return None
+        seen.add(key)
+        return {
+            "rule": rule_obj["id"],
+            "category": rule_obj["category"],
+            "hint": rule_obj["hint"],
+            "path": path,
+            "line": line,
+            "side": "history",
+            "message": rule_obj["message"],
+            "snippet": snippet,
+        }
+
+    for idx, m in enumerate(matches):
+        sha, subject, body = m.group(1), m.group(2), m.group(3)
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        chunk = text[m.end():end]
+        short = sha[:12]
+        subject_clean = subject.strip()[:120]
+
+        if chunk.strip():
+            added_map, _ = parse_unified(chunk)
+            for path, lines in added_map.items():
+                norm = path.replace("\\", "/")
+                if SKIP_SIGNAL_PATHS.search(norm):
+                    continue
+                base = norm.rsplit("/", 1)[-1]
+                ext = os.path.splitext(base)[1].lower()
+                if base.lower().startswith("dockerfile"):
+                    ext = ".dockerfile"
+                for lineno, raw_line in lines:
+                    for r in secret_rules:
+                        if r["exts"] is not None and ext not in r["exts"]:
+                            continue
+                        sig = consider(r, path, lineno, raw_line)
+                        if sig:
+                            sig["commit"] = short
+                            sig["commit_subject"] = subject_clean
+                            signals.append(sig)
+
+        message_text = (subject + "\n" + body).strip()
+        if message_text:
+            for raw_line in message_text.splitlines():
+                for r in msg_rules:
+                    sig = consider(r, "(commit message)", 0, raw_line)
+                    if sig:
+                        sig["commit"] = short
+                        sig["commit_subject"] = subject_clean
+                        signals.append(sig)
+
+    signals.sort(key=lambda s: (SIGNAL_ORDER.get(s["hint"], 9), s.get("commit", ""), s["path"], s["line"]))
+    meta["signals"] = signals
+    return meta
+
+
 def collect(args):
     repo = Path(args.repo).resolve()
     warnings = []
@@ -715,12 +1008,16 @@ def collect(args):
     diff_spec = []
     head_label = "working tree"
     base_label = "HEAD"
+    history_kind = None
+    history_selector = None
 
     if args.range:
         mode = "range"
         diff_spec = [args.range]
         base_label = args.range
         head_label = args.range
+        history_kind = "range"
+        history_selector = history_selector_for_range(args.range)
     elif args.commit:
         mode = "commit"
         commit_sha = rev_parse(repo, args.commit)
@@ -733,6 +1030,8 @@ def collect(args):
         diff_spec = [base_sha, commit_sha]
         head_label = commit_sha[:12] + (f" ({args.commit})" if args.commit != commit_sha else "")
         base_label = parent[:12] if parent else "(root commit / empty tree)"
+        history_kind = "commit"
+        history_selector = commit_sha
     elif args.staged:
         mode = "staged"
         diff_spec = ["--cached"]
@@ -776,6 +1075,9 @@ def collect(args):
             diff_spec = [base_sha]
             head_label = "working tree"
             include_untracked = True
+            if head_sha:
+                history_kind = "range"
+                history_selector = f"{base_sha}..HEAD"
 
     # --- diff name-status ---------------------------------------------------
     rc, ns_raw, ns_err = run_git_bytes(repo, ["diff", "--name-status", "-z", "-M", *diff_spec])
@@ -858,18 +1160,67 @@ def collect(args):
     files.sort(key=lambda f: f["path"])
 
     # --- signals ------------------------------------------------------------
-    signals = scan_signals(files, added, removed, untracked_lines)
-    signals.sort(key=lambda s: (SIGNAL_ORDER.get(s["hint"], 9), s["path"], s["line"]))
+    raw_signals = scan_signals(files, added, removed, untracked_lines)
+    raw_signals.sort(key=lambda s: (SIGNAL_ORDER.get(s["hint"], 9), s["path"], s["line"]))
+    current_keys = {(s["rule"], s["path"], s["snippet"]) for s in raw_signals if s.get("side") == "added"}
+
+    # --- ignore config (.security-shadow.json) ------------------------------
+    ignore_rules, config_meta = load_ignore_config(repo, args, warnings)
+
+    # --- history secret scan ------------------------------------------------
+    max_signals = max(1, args.max_signals)
+    history = {
+        "enabled": False,
+        "kind": history_kind,
+        "commits_total": 0,
+        "commits_scanned": 0,
+        "truncated": False,
+        "signals": [],
+    }
+    if getattr(args, "no_history", False):
+        history["skipped_reason"] = "disabled by --no-history"
+    elif history_kind is None or history_selector is None:
+        history["kind"] = None
+        history["skipped_reason"] = "no commits in scope for this mode"
+    else:
+        history = scan_history_secrets(
+            repo, history_kind, history_selector,
+            getattr(args, "max_history_commits", DEFAULT_MAX_HISTORY_COMMITS),
+            current_keys, warnings,
+        )
+        if history.get("error"):
+            warnings.append("History secret scan failed: " + history["error"])
+        raw_history_signals = history.get("signals", [])
+        if len(raw_history_signals) > max_signals:
+            warnings.append(f"History signals capped at {max_signals} of {len(raw_history_signals)}; raise --max-signals to see all.")
+            history["signals_truncated"] = True
+            history["signals"] = raw_history_signals[:max_signals]
+        else:
+            history["signals_truncated"] = False
+
+    # --- apply suppressions & counts ---------------------------------------
+    active_current, ignored_current = split_ignored(raw_signals, ignore_rules)
+    active_history, ignored_history = split_ignored(history.get("signals", []), ignore_rules)
+    history["signals"] = active_history
+    history["signals_ignored"] = len(ignored_history)
 
     hint_counts = {"high": 0, "review": 0, "info": 0}
-    for s in signals:
+    for s in raw_signals:
         hint_counts[s["hint"]] = hint_counts.get(s["hint"], 0) + 1
-    total_signals = len(signals)
-    max_signals = max(1, args.max_signals)
+    active_hint_counts = {"high": 0, "review": 0, "info": 0}
+    for s in active_current:
+        active_hint_counts[s["hint"]] = active_hint_counts.get(s["hint"], 0) + 1
+
+    total_signals = len(active_current)
     signals_truncated = total_signals > max_signals
     if signals_truncated:
-        warnings.append(f"Heuristic signals capped at {max_signals} of {total_signals}; raise --max-signals to see all.")
-    signals_out = signals[:max_signals]
+        warnings.append(f"Heuristic signals capped at {max_signals} of {total_signals} active signals; raise --max-signals to see all.")
+    signals_out = active_current[:max_signals]
+
+    ignored_out = ignored_current + ignored_history
+    if len(ignored_out) > MAX_IGNORED_SIGNALS:
+        warnings.append(f"Suppressed signal list capped at {MAX_IGNORED_SIGNALS} of {len(ignored_out)} entries.")
+        ignored_out = ignored_out[:MAX_IGNORED_SIGNALS]
 
     # --- summary / categories / scanners -----------------------------------
     added_total = sum(f["added"] for f in files if isinstance(f["added"], int))
@@ -911,15 +1262,24 @@ def collect(args):
             "removed_lines": removed_total,
             "untracked_files": sum(1 for f in files if f["untracked"]),
             "binary_files": sum(1 for f in files if f["binary"]),
+            "signals_raw_total": len(raw_signals),
+            "signals_ignored": len(ignored_current),
             "signals_total": total_signals,
-            "signals_high": hint_counts.get("high", 0),
-            "signals_review": hint_counts.get("review", 0),
-            "signals_info": hint_counts.get("info", 0),
+            "signals_high": active_hint_counts.get("high", 0),
+            "signals_review": active_hint_counts.get("review", 0),
+            "signals_info": active_hint_counts.get("info", 0),
             "signals_truncated": signals_truncated,
+            "history_commits_total": history.get("commits_total", 0),
+            "history_commits_scanned": history.get("commits_scanned", 0),
+            "history_signals": len(history.get("signals", [])),
+            "history_signals_ignored": history.get("signals_ignored", 0),
         },
+        "config": config_meta,
         "categories": categories,
         "files": files,
         "signals": signals_out,
+        "history": history,
+        "ignored_signals": ignored_out,
         "scanners": scanners,
         "warnings": warnings,
     }
@@ -943,6 +1303,13 @@ def render_markdown(res):
     lines.append(f"- Mode: `{res['mode']}` | Base: `{res['base']}` | Head/compare: `{res['head']}`")
     if res.get("branch"):
         lines.append(f"- Branch: `{res['branch']}`")
+    cfg = res.get("config") or {}
+    if cfg.get("found"):
+        suppressed = s.get("signals_ignored", 0) + s.get("history_signals_ignored", 0)
+        lines.append(
+            f"- Ignore config: `{cfg.get('path')}` ({cfg.get('active', 0)} active rule(s), "
+            f"{len(cfg.get('expired', []))} expired, {len(cfg.get('invalid', []))} invalid; signals suppressed: {suppressed})"
+        )
     lines.append(f"- Generated: {res['generated_at']}")
     lines.append(
         f"- Summary: **{s['files']} files** | **+{s['added_lines']} / -{s['removed_lines']}** | "
@@ -985,10 +1352,18 @@ def render_markdown(res):
     lines.append("## Heuristic signals (verify manually - hints, NOT findings)")
     lines.append("")
     if res["signals"]:
-        lines.append(
-            f"Total: {s['signals_total']} (high hint: {s['signals_high']}, review: {s['signals_review']}, "
-            f"info: {s['signals_info']})"
-        )
+        ignored_now = s.get("signals_ignored", 0)
+        raw_total = s.get("signals_raw_total", s["signals_total"])
+        if ignored_now:
+            lines.append(
+                f"Active signals: {s['signals_total']} (high hint: {s['signals_high']}, review: {s['signals_review']}, "
+                f"info: {s['signals_info']}) | raw before suppressions: {raw_total} | suppressed: {ignored_now}"
+            )
+        else:
+            lines.append(
+                f"Total: {s['signals_total']} (high hint: {s['signals_high']}, review: {s['signals_review']}, "
+                f"info: {s['signals_info']})"
+            )
         if s["signals_truncated"]:
             lines.append(f"_Showing first {len(res['signals'])} signals._")
         lines.append("")
@@ -1004,9 +1379,69 @@ def render_markdown(res):
             )
         lines.append("")
         lines.append("> Hints come from regex matching on added/removed lines. Confirm each in context, discard false positives, and never report a hint as a finding without evidence.")
+    elif s.get("signals_ignored"):
+        lines.append(
+            f"_No active heuristic signals: all {s['signals_ignored']} raw signal(s) are suppressed by ignore config. "
+            "This does not mean the change is safe - complete the manual review._"
+        )
     else:
         lines.append("_No heuristic signals. This does not mean the change is safe - complete the manual review._")
     lines.append("")
+
+    lines.append("## History secret scan (commits in scope)")
+    lines.append("")
+    hist = res.get("history") or {}
+    if not hist.get("enabled"):
+        lines.append(f"_Skipped: {hist.get('skipped_reason', 'unavailable')}._")
+    elif hist.get("error"):
+        lines.append(f"_History scan failed: {hist['error']}_")
+    elif hist.get("commits_total", 0) == 0:
+        lines.append("_No commits in scope (0 commits)._")
+    else:
+        scanned = hist.get("commits_scanned", 0)
+        total = hist.get("commits_total", 0)
+        note = f"Scanned {scanned} of {total} commit(s) (newest first, merges excluded)."
+        if hist.get("truncated"):
+            note += " **Truncated** - older commits were not scanned (raise `--max-history-commits` to widen)."
+        lines.append(note)
+        lines.append("")
+        hsig = hist.get("signals") or []
+        if hsig:
+            lines.append("| Commit | Hint | Rule | Location | Note | Snippet |")
+            lines.append("|---|---|---|---|---|---|")
+            for sig in hsig:
+                loc = f"`{sig['path']}:{sig['line']}`" if sig.get("line") else f"`{sig['path']}`"
+                snip = sig["snippet"].replace("|", "\\|").replace("`", "'")
+                if len(snip) > 90:
+                    snip = snip[:89] + "..."
+                lines.append(
+                    f"| `{sig.get('commit', '')}` | {sig['hint']} | {sig['rule']} | {loc} | {sig['message']} | `{snip}` |"
+                )
+            lines.append("")
+            lines.append("> A secret committed and later removed in the same change is still exposed in git history. Verify it and rotate it; deleting the line is not enough.")
+        else:
+            lines.append("_No secret-like added lines or commit-message tokens found in the scanned commits (heuristic, not a guarantee)._")
+    lines.append("")
+
+    ignored = res.get("ignored_signals") or []
+    if ignored:
+        lines.append("## Suppressed signals (ignore config)")
+        lines.append("")
+        lines.append("Accepted via `.security-shadow.json` and listed for auditability. Ignore rules only suppress heuristic signals; they never replace manual review.")
+        lines.append("")
+        lines.append("| Hint | Rule | Location | Side | Reason | Expires | By |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for sig in ignored:
+            meta = sig.get("ignored", {})
+            loc = f"`{sig['path']}:{sig['line']}`" if sig.get("line") else f"`{sig['path']}`"
+            side = ("history " + str(sig.get("commit", ""))) if sig.get("side") == "history" else str(sig.get("side", ""))
+            reason = str(meta.get("reason", "")).replace("|", "\\|")
+            expires = meta.get("expires") or "never"
+            by = meta.get("by") or "-"
+            lines.append(
+                f"| {sig['hint']} | {sig['rule']} | {loc} | {side} | {reason} | {expires} | {by} |"
+            )
+        lines.append("")
 
     lines.append("## Scanners")
     lines.append("")
@@ -1054,6 +1489,13 @@ def build_parser():
     scope.add_argument("--working", action="store_true", help="Only uncommitted changes (working tree vs HEAD + untracked).")
     p.add_argument("--json", action="store_true", help="Emit JSON instead of Markdown.")
     p.add_argument("--max-signals", type=int, default=DEFAULT_MAX_SIGNALS, help="Cap on signals in the output.")
+    p.add_argument("--no-history", action="store_true", help="Skip the commit-history secret scan.")
+    p.add_argument("--max-history-commits", type=int, default=DEFAULT_MAX_HISTORY_COMMITS,
+                   help="Max commits scanned for secrets in history, newest first (default: 100).")
+    cfg = p.add_mutually_exclusive_group()
+    cfg.add_argument("--config", metavar="PATH",
+                     help="Path to a .security-shadow.json ignore config (default: <repo>/.security-shadow.json if present).")
+    cfg.add_argument("--no-config", action="store_true", help="Ignore any .security-shadow.json config file.")
     p.add_argument("--version", action="version", version=f"shadow_scope {VERSION}")
     return p
 
