@@ -1,0 +1,8 @@
+# Security Shadow reports can contain sensitive code details — do not commit them
+security-shadow-report.md
+SECURITY-SHADOW*.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
